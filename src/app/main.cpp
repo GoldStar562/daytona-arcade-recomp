@@ -21,6 +21,9 @@
 #include "app/pacing.h"
 #include "runtime/test_hold.h"
 #include "app/link_socket.h"
+#ifndef M2_MOBILE
+#include "app/hub_link.h"
+#endif
 #include "app/gpu/gpu_renderer.h"
 #include "app/launcher.h"
 #include "app/native_audio.h"
@@ -119,8 +122,21 @@ private:
 };
 
 // The launcher's link play status line.
-std::string link_status(const rt::CommBoard *board, const app::TcpLink *link, const app::Config &cfg) {
+std::string link_status(const rt::CommBoard *board, const app::TcpLink *link, const app::Config &cfg,
+                        const std::string &server_status) {
     if (!cfg.link) return "off";
+#ifndef M2_MOBILE
+    if (cfg.link_server_mode) {
+        if (!board) return "not started";
+        if (server_status.empty()) return "server mode takes effect after reset";
+        if (board->link() == rt::CommBoard::Link::Up)
+            return "linked through server: cabinet " + std::to_string(board->id()) + " of " + std::to_string(board->count());
+        if (board->link() == rt::CommBoard::Link::Lost) return "lost: " + server_status + " (reset to try again)";
+        return server_status;
+    }
+#else
+    (void)server_status;
+#endif
     if (!board || !link) return "not started";
     switch (board->link()) {
     case rt::CommBoard::Link::Off: return "on (the game has not started the link: set LINK ID in test mode)";
@@ -312,6 +328,9 @@ int main(int argc, char **argv) {
     app::Launcher launcher(cfg, window);
     app::ForceFeedback ffb; // the drive board on the steering device
     std::unique_ptr<app::TcpLink> link; // link play (declared first: outlives the game, which holds it)
+#ifndef M2_MOBILE
+    std::unique_ptr<app::HubLink> hub;
+#endif
     std::unique_ptr<rt::GameLoop> game;
     const std::string eeprom_path = pref_file("ioboard_eeprom.bin"), backup_path = pref_file("backup_ram.bin");
     auto save_nv = [&] {
@@ -326,6 +345,9 @@ int main(int argc, char **argv) {
         audio.close();
         game.reset();
         link.reset();
+#ifndef M2_MOBILE
+        hub.reset();
+#endif
         have_audio = false;
         native_fault = false;
         native_active = cfg.native_audio;
@@ -350,10 +372,21 @@ int main(int argc, char **argv) {
             load_file(eeprom_path, game->board().io().eeprom);
             load_file(backup_path, game->board().backup_ram());
             if (cfg.link) { // link play: the communication board on TCP
-                link = std::make_unique<app::TcpLink>(uint16_t(cfg.link_port), cfg.link_next);
-                if (!link->error().empty()) throw std::runtime_error("Link play: " + link->error());
-                game->board().set_link(link.get(), cfg.link_framesync);
-                std::printf("daytona: link play: listening on port %d, next cabinet %s\n", cfg.link_port, cfg.link_next.c_str());
+#ifndef M2_MOBILE
+                if (cfg.link_server_mode) {
+                    hub = std::make_unique<app::HubLink>(cfg.link_server);
+                    if (hub->failed()) throw std::runtime_error("Link play: " + hub->status());
+                    game->board().set_hub_link(hub.get());
+                    std::printf("daytona: link server %s\n", cfg.link_server.c_str());
+                } else {
+#endif
+                    link = std::make_unique<app::TcpLink>(uint16_t(cfg.link_port), cfg.link_next);
+                    if (!link->error().empty()) throw std::runtime_error("Link play: " + link->error());
+                    game->board().set_link(link.get(), cfg.link_framesync);
+                    std::printf("daytona: link play: listening on port %d, next cabinet %s\n", cfg.link_port, cfg.link_next.c_str());
+#ifndef M2_MOBILE
+                }
+#endif
             }
             launcher.set_error("");
             return true;
@@ -362,6 +395,9 @@ int main(int argc, char **argv) {
             audio.close();
             game.reset();
             link.reset();
+#ifndef M2_MOBILE
+            hub.reset();
+#endif
             launcher.set_error(e.what());
             return false;
         }
@@ -575,7 +611,11 @@ int main(int argc, char **argv) {
                 else if (!db.motor_on || db.effect == E::None || db.effect == E::Resistance) cfg.controls.spring = 7.f / 31.f;
             }
             launcher.set_ffb_device(ffb.device_kind());
-            launcher.set_link_status(link_status(game->board().comm_board(), link.get(), cfg));
+#ifndef M2_MOBILE
+            launcher.set_link_status(link_status(game->board().comm_board(), link.get(), cfg, hub ? hub->status() : ""));
+#else
+            launcher.set_link_status(link_status(game->board().comm_board(), link.get(), cfg, ""));
+#endif
             if (game->sound()) {
                 game->sound()->set_volumes(cfg.music_volume, cfg.effects_volume);
                 if (have_audio) audio.push(*game->sound(), cfg.mute ? 0.0f : cfg.volume, pacer.pacing().game_hz / kArcadeHz);

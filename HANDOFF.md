@@ -1,5 +1,38 @@
 # Handoff
 
+## Server-mediated link play (2026-12-27)
+
+Desktop Revision A has an opt-in server mode beside the unchanged TCP ring.
+`daytona_link_server PORT PLAYERS` accepts 2-8 cabinets, assigns master id 1,
+orders their 0x1c0-byte contributions and broadcasts them; each cabinet
+reconstructs the comm board's ring slots locally. The server does not run race
+physics or validate the contents. It has one lobby, bounded non-blocking TCP
+queues and a three-second missing-update timeout; all cabinets lose the
+session on a disconnect and must reset. It is unauthenticated and unencrypted:
+use a trusted network or VPN. There is no matchmaking or NAT traversal.
+The game's frame sync option is specific to the original ring.
+
+ROM-free tests exercise real localhost connections for 2, 4 and 8 cabinets,
+numbering, state placement, flag transitions, stalled and disconnected peers,
+and restarting a lobby. The server and hub tests also build and pass with
+MSVC on Windows. A separate virtual-delay model found worst update ages
+of 34, 51 and 102 ms for eight cabinets with symmetric 10, 25 and 50 ms
+one-way client/server links, respectively, including 17 ms frame sampling.
+These are simulated, not internet measurements.
+
+With the locally supplied Revision A ROM, two headless cabinets reached the
+race through the server with `m2run --realtime --link-delay 5` and
+`--link-delay 25` on each cabinet (20 and 100 ms simulated player-to-player
+round trips, before scheduling overhead). Four cabinets also reached a /4 race
+with 25 ms per client/server direction; all four kept their links until the
+first process exited at frame 4500. After the final transport changes, two
+cabinets also linked in a shorter 25 ms-per-direction smoke test. The earlier
+failed run was a test-harness bug: its realtime sleep was inside the optional
+screen-dump branch, stalling the game. Moving it to every frame corrected the test.
+Not checked: a full race, actual WAN/jitter/loss, or eight running games. Vita
+server mode is not supported. TCP retransmission can still stall
+updates, and no server can remove physical network latency.
+
 ## Widescreen opponent visibility (2026-10-14)
 
 Both ROM revisions use enhancement hooks before the opponent car-cell bit test

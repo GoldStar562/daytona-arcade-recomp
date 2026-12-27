@@ -14,6 +14,8 @@ int main() {
     original.aspect = "21:9";
     original.draw_distance = 2;
     original.draw_budget = 5000;
+    original.link_server_mode = true;
+    original.link_server = "example.test:15114";
     std::ostringstream output;
     original.write(output);
     app::Config loaded;
@@ -21,6 +23,8 @@ int main() {
     loaded.read(input);
     check(loaded.aspect_ratio() == 21.0 / 9.0 && loaded.draw_budget == 5000 && loaded.draw_distance == 2,
           "custom budget independent of aspect and distance survives save/load");
+    check(loaded.link_server_mode && loaded.link_server == "example.test:15114",
+          "server link settings survive save/load");
     std::istringstream automatic("draw_budget=0\naspect=21:9\n");
     loaded.read(automatic);
     check(loaded.draw_budget == 0 && loaded.aspect_ratio() == 21.0 / 9.0, "return to Automatic survives load");

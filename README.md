@@ -106,6 +106,34 @@ GAME SYSTEM set **LINK ID** (one MASTER, the others SLAVE) and a different
 `--profile 2` (its own settings and saves) and give the two different ports,
 e.g. 15112 and 15113, each the other's as next.
 
+### Server-mediated link (desktop, experimental)
+
+Alternatively, run one server on a computer all players can reach:
+
+```
+cmake --build build --config Release --target daytona_link_server
+```
+
+Run `build\Release\daytona_link_server.exe 15114 4` on Windows with Visual
+Studio, or `./build/daytona_link_server 15114 4` with a single-configuration
+build on Linux or macOS.
+The arguments are the TCP port and the exact number of cabinets (2-8). Each
+player enables **Link to other cabinets** and **Use link server**, enters the
+same server `host:port`, and resets. Set one game's LINK ID to MASTER, the
+others to SLAVE, and use distinct CAR NUMBERs as above. The server waits for
+all cabinets and exactly one master. A disconnect or three seconds without an
+update ends the session for everyone; reset the cabinets to reconnect. The
+server can host one session at a time.
+
+The server orders and distributes the cabinets' state; the game still
+simulates each car locally, so this is not authoritative race physics or
+anti-cheat. The route from player to server to player still adds network
+latency, and TCP retransmissions can add more. Choose a server near the
+players. This mode is incompatible with the ring and Vita transports. It has
+no authentication or encryption: use it only on a trusted network or VPN.
+There is no matchmaking or automatic NAT traversal; the server's TCP port
+must be reachable through any firewall or router.
+
 ## Playing
 
     build/daytona

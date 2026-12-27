@@ -67,6 +67,7 @@ private:
     std::string link_status_ = "off";
     std::string pacing_status_;
     char link_next_buf_[256] = {};
+    char link_server_buf_[256] = {};
     char path_buf_[1024] = {};
 
     std::mutex dialog_mutex_;

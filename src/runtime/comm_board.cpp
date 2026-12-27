@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 
@@ -21,7 +22,7 @@ constexpr auto kSyncTimeout = std::chrono::seconds(3);
 }
 
 CommBoard::Link CommBoard::link() const {
-    if (!transport_ || !linkenable_) return Link::Off;
+    if ((!transport_ && !hub_) || !linkenable_) return Link::Off;
     if (linkalive_ == 1) return Link::Up;
     if (linkalive_ == 2) return Link::Lost;
     return Link::Waiting;
@@ -31,6 +32,7 @@ void CommBoard::cn_w(uint8_t data) {
     cn_ = data & 0x01;
     if (!cn_) {
         // reset command
+        if (hub_ && linkenable_) hub_->reset();
         linkenable_ = 0x00;
         zfg_ = 0;
         cn_ = 0;
@@ -43,6 +45,7 @@ void CommBoard::cn_w(uint8_t data) {
         linkcount_ = 0x00;
         linktimer_ = 0x00e8; // 58 fps * 4s
         rx_.clear();
+        hub_dirty_ = false;
 
         // zero memory
         std::memset(shared_, 0, 0x4000);
@@ -66,7 +69,10 @@ uint8_t CommBoard::fg_r() {
     return uint8_t(fg_ | (~zfg_ << 7) | 0x7e);
 }
 
-void CommBoard::vblank() { comm_tick(); }
+void CommBoard::vblank() {
+    if (hub_) hub_tick(true);
+    else comm_tick();
+}
 
 void CommBoard::lost() {
     linkalive_ = 0x02;
@@ -74,6 +80,10 @@ void CommBoard::lost() {
 }
 
 void CommBoard::comm_tick() {
+    if (hub_) {
+        hub_tick(false);
+        return;
+    }
     if (linkenable_ != 0x01 || !transport_) return;
     transport_->poll();
     const int frame_start = 0x2000;
@@ -242,6 +252,10 @@ void CommBoard::read_fg() {
         zfg_delay_--;
         return;
     }
+    if (hub_) {
+        hub_tick(false);
+        return;
+    }
     if (linkalive_ != 0x01 || !transport_) return;
     const int frame_start = 0x2000;
     const int frame_size = shared_[0x13] << 8 | shared_[0x12];
@@ -274,6 +288,76 @@ void CommBoard::read_fg() {
             transport_->poll();
         }
     } while (linktimer_ == 0x01);
+}
+
+void CommBoard::hub_tick(bool send) {
+    if (!hub_ || linkenable_ != 1) return;
+    if (linkalive_ == 2) {
+        shared_[0] = 0xff;
+        return;
+    }
+    const bool master = fg_ == 1 || shared_[1] == 1;
+    hub_->poll(master);
+    if (hub_->failed()) {
+        lost();
+        shared_[0] = 0xff;
+        return;
+    }
+    if (!hub_->ready()) {
+        shared_[0] = 0;
+        shared_[2] = shared_[3] = 0xff;
+        return;
+    }
+    if (linkalive_ == 0) {
+        const int id = hub_->id(), count = hub_->count();
+        if (count < 2 || count > 8 || id < 1 || id > count) {
+            std::fprintf(stderr, "comm board: invalid server link identity %d of %d\n", id, count);
+            lost();
+            shared_[0] = 0xff;
+            return;
+        }
+        linkid_ = uint8_t(id);
+        linkcount_ = uint8_t(count);
+        linkalive_ = 1;
+        shared_[0] = 1;
+        shared_[2] = linkid_;
+        shared_[3] = linkcount_;
+    }
+    const int frame_size = shared_[0x13] << 8 | shared_[0x12];
+    const int offset = shared_[0x15] << 8 | shared_[0x14];
+    if (frame_size != 0x0e00 || offset != HubTransport::kStateSize) {
+        std::fprintf(stderr, "comm board: unsupported server link block layout\n");
+        lost();
+        shared_[0] = 0xff;
+        return;
+    }
+    uint8_t state[HubTransport::kStateSize];
+    int id = 0, result;
+    while ((result = hub_->read_state(id, state)) > 0) {
+        if (id < 1 || id > linkcount_) {
+            std::fprintf(stderr, "comm board: invalid server link cabinet id %d\n", id);
+            lost();
+            shared_[0] = 0xff;
+            return;
+        }
+        for (int slot = 0; slot < 8; ++slot) {
+            const int source = (int(linkid_) + slot) % int(linkcount_) + 1;
+            if (source != id) continue;
+            for (int j = 0; j < HubTransport::kStateSize; ++j)
+                shared_[(0x2000 + offset + slot * HubTransport::kStateSize + j) & 0x3fff] = state[j];
+        }
+        hub_dirty_ = true;
+    }
+    if (result < 0 || (send && !hub_->send_state(shared_ + 0x2000))) {
+        lost();
+        shared_[0] = 0xff;
+        return;
+    }
+    if (send) {
+        if (hub_dirty_) zfg_ ^= 1;
+        hub_dirty_ = false;
+        zfg_delay_ = 2;
+    }
 }
 
 // One whole frame into buffer0_: data_size, or 0 while it is not all here

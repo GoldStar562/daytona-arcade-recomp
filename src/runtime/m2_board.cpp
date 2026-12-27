@@ -223,6 +223,15 @@ void M2Board::set_link(LinkTransport *transport, bool framesync) {
     comm_board_->set_framesync(framesync);
 }
 
+void M2Board::set_hub_link(HubTransport *transport) {
+    if (!transport) {
+        comm_board_.reset();
+        return;
+    }
+    comm_board_ = std::make_unique<CommBoard>(comm_.data());
+    comm_board_->set_hub_transport(transport);
+}
+
 void M2Board::set_wide_margin(int pixels) {
     geo_->set_wide_margin(pixels);
     video_->set_wide_margin(pixels);

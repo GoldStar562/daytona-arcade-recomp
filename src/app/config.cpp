@@ -80,6 +80,8 @@ void Config::read(std::istream &f) {
         else if (k == "link_port") link_port = std::clamp(std::atoi(v.c_str()), 1, 65535);
         else if (k == "link_next") link_next = v;
         else if (k == "link_framesync") link_framesync = v == "1";
+        else if (k == "link_server_mode") link_server_mode = v == "1";
+        else if (k == "link_server") link_server = v;
         else if (k == "ffb_strength") ffb_strength = std::clamp(std::strtof(v.c_str(), nullptr), 0.0f, 1.0f);
         else if (k == "ffb_invert") ffb_invert = v == "1";
         else if (k == "ffb_log") ffb_log = v == "1";
@@ -139,6 +141,8 @@ void Config::write(std::ostream &f) const {
     f << "link_port=" << link_port << "\n";
     f << "link_next=" << link_next << "\n";
     f << "link_framesync=" << (link_framesync ? 1 : 0) << "\n";
+    f << "link_server_mode=" << (link_server_mode ? 1 : 0) << "\n";
+    f << "link_server=" << link_server << "\n";
     f << "ffb_strength=" << ffb_strength << "\n";
     f << "ffb_invert=" << (ffb_invert ? 1 : 0) << "\n";
     f << "ffb_log=" << (ffb_log ? 1 : 0) << "\n";

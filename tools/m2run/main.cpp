@@ -6,6 +6,7 @@
 //         [--aspect W:H [--hud-edges] [--stretch-backdrop]] [--draw-distance N] [--frame-skip N]
 //         [--dump-from FRAME] [--native-audio-check] [--nvram DIR] [--save-nvram DIR]
 //         [--link-listen PORT --link-next HOST:PORT [--link-sync]]
+//         [--link-server HOST:PORT] [--realtime] [--link-log] [--link-delay MS]
 //         [--draw-budget N] [--draw-order-only] [--original-selection] [--scenery-log FILE]
 //
 // --draw-budget is an override independent of --draw-distance:
@@ -43,24 +44,83 @@
 #include "../common/nvram.h"
 #include "../common/scenery_log.h"
 #include "app/link_socket.h"
+#ifdef M2_HUB_LINK
+#include "app/hub_link.h"
+#endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <fstream>
 #include <iterator>
 #include <sstream>
 #include <string>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
 namespace {
+
+#ifdef M2_HUB_LINK
+// Adds a controlled delay to each direction of a server connection for local tests.
+class DelayedHub final : public rt::HubTransport {
+public:
+    DelayedHub(app::HubLink &link, int delay) : link_(link), delay_(delay) {}
+    void poll(bool master) override {
+        link_.poll(master);
+        while (!outgoing_.empty() && outgoing_.front().due <= Clock::now()) {
+            if (!link_.send_state(outgoing_.front().state.data())) { failed_ = true; return; }
+            outgoing_.pop_front();
+        }
+        int source;
+        Update update{};
+        int result;
+        while ((result = link_.read_state(source, update.state.data())) > 0) {
+            if (incoming_.size() >= 512) { failed_ = true; return; }
+            update.id = source;
+            update.due = Clock::now() + delay_;
+            incoming_.push_back(update);
+        }
+        if (result < 0) failed_ = true;
+    }
+    void reset() override { link_.reset(); incoming_.clear(); outgoing_.clear(); failed_ = false; }
+    bool ready() const override { return link_.ready() && !failed_; }
+    bool failed() const override { return link_.failed() || failed_; }
+    int id() const override { return link_.id(); }
+    int count() const override { return link_.count(); }
+    bool send_state(const uint8_t *state) override {
+        if (!ready() || outgoing_.size() >= 512) { failed_ = true; return false; }
+        Update update{};
+        update.due = Clock::now() + delay_;
+        std::copy_n(state, kStateSize, update.state.begin());
+        outgoing_.push_back(update);
+        return true;
+    }
+    int read_state(int &source, uint8_t *state) override {
+        if (failed()) return -1;
+        if (incoming_.empty() || incoming_.front().due > Clock::now()) return 0;
+        source = incoming_.front().id;
+        std::copy(incoming_.front().state.begin(), incoming_.front().state.end(), state);
+        incoming_.pop_front();
+        return 1;
+    }
+private:
+    using Clock = std::chrono::steady_clock;
+    struct Update { Clock::time_point due; int id = 0; std::array<uint8_t, kStateSize> state{}; };
+    app::HubLink &link_;
+    std::chrono::milliseconds delay_;
+    std::deque<Update> incoming_, outgoing_;
+    bool failed_ = false;
+};
+#endif
 
 // Linear resampling of interleaved stereo to `rate`, added into out.
 void mix_into(std::vector<float> &out, const std::vector<float> &in, double in_rate, double rate) {
@@ -96,29 +156,33 @@ int main(int argc, char **argv) {
     }
     const std::string dir = argv[1];
     const uint64_t frames = std::strtoull(argv[2], nullptr, 10);
-    std::string dump_dir, inputs_path, wav_path, nvram_dir, save_nvram_dir, link_next, scenery_log_path;
+    std::string dump_dir, inputs_path, wav_path, nvram_dir, save_nvram_dir, link_next, link_server, scenery_log_path;
     int link_listen = 0;
-    bool link_sync = false, native_check = false;
+    int link_delay = 0;
+    bool link_sync = false, native_check = false, realtime = false, link_log = false;
     uint64_t every = 0, dump_from = 0;
     double aspect = 0;
     int frame_skip = 0;
     bool hud_edges = false, stretch_backdrop = false, original_selection = false;
     uint32_t draw_budget = 0;
     for (int i = 3; i < argc; i++) {
-        if (!std::strcmp(argv[i], "--draw-budget") && i + 1 == argc) {
-            std::fprintf(stderr, "m2run: --draw-budget needs a value\n");
+        if ((!std::strcmp(argv[i], "--draw-budget") || !std::strcmp(argv[i], "--link-delay")) && i + 1 == argc) {
+            std::fprintf(stderr, "m2run: %s needs a value\n", argv[i]);
             return 2;
         }
         if (!std::strcmp(argv[i], "--hud-edges")) hud_edges = true;
         if (!std::strcmp(argv[i], "--stretch-backdrop")) stretch_backdrop = true;
         if (!std::strcmp(argv[i], "--link-sync")) link_sync = true;
+        if (!std::strcmp(argv[i], "--realtime")) realtime = true;
+        if (!std::strcmp(argv[i], "--link-log")) link_log = true;
         if (!std::strcmp(argv[i], "--native-audio-check")) native_check = true;
         if (!std::strcmp(argv[i], "--draw-order-only")) rt::EnhanceDiagnostics::draw_order_only = true;
         if (!std::strcmp(argv[i], "--original-selection")) original_selection = true;
     }
     for (int i = 3; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--hud-edges") || !std::strcmp(argv[i], "--stretch-backdrop") ||
-            !std::strcmp(argv[i], "--link-sync") || !std::strcmp(argv[i], "--native-audio-check") ||
+            !std::strcmp(argv[i], "--link-sync") || !std::strcmp(argv[i], "--realtime") || !std::strcmp(argv[i], "--link-log") ||
+            !std::strcmp(argv[i], "--native-audio-check") ||
             !std::strcmp(argv[i], "--draw-order-only") || !std::strcmp(argv[i], "--original-selection")) { i--; continue; }
         if (!std::strcmp(argv[i], "--inputs")) inputs_path = argv[i + 1];
         else if (!std::strcmp(argv[i], "--dump")) dump_dir = argv[i + 1];
@@ -129,6 +193,16 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--save-nvram")) save_nvram_dir = argv[i + 1];
         else if (!std::strcmp(argv[i], "--link-listen")) link_listen = std::atoi(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--link-next")) link_next = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--link-server")) link_server = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--link-delay")) {
+            char *end = nullptr;
+            const long delay = std::strtol(argv[i + 1], &end, 10);
+            if (!argv[i + 1][0] || !end || *end || delay < 0 || delay > 250) {
+                std::fprintf(stderr, "m2run: --link-delay must be 0..250 ms per direction\n");
+                return 2;
+            }
+            link_delay = int(delay);
+        }
         else if (!std::strcmp(argv[i], "--draw-distance")) rt::GameLoop::set_draw_distance(std::atoi(argv[i + 1]));
         else if (!std::strcmp(argv[i], "--draw-budget")) {
             if (!rt::parse_scenery_budget(argv[i + 1], draw_budget)) {
@@ -164,6 +238,24 @@ int main(int argc, char **argv) {
         uint64_t native_rendered = 0;
         if (!nvram_dir.empty()) tools::load_nvram(game, nvram_dir);
         std::unique_ptr<app::TcpLink> link;
+        if (link_delay && (link_server.empty() || !realtime))
+            throw std::runtime_error("--link-delay needs --link-server and --realtime");
+        if (!link_server.empty() && (link_listen > 0 || !link_next.empty() || link_sync))
+            throw std::runtime_error("--link-server cannot be combined with ring link options");
+#ifdef M2_HUB_LINK
+        std::unique_ptr<app::HubLink> hub;
+        std::unique_ptr<DelayedHub> delayed_hub;
+        if (!link_server.empty()) {
+            hub = std::make_unique<app::HubLink>(link_server);
+            if (hub->failed()) throw std::runtime_error("link server: " + hub->status());
+            if (link_delay) {
+                delayed_hub = std::make_unique<DelayedHub>(*hub, link_delay);
+                game.board().set_hub_link(delayed_hub.get());
+            } else game.board().set_hub_link(hub.get());
+        }
+#else
+        if (!link_server.empty()) throw std::runtime_error("server link is not available on this build");
+#endif
         if (link_listen > 0 || !link_next.empty()) {
             link = std::make_unique<app::TcpLink>(uint16_t(link_listen), link_next);
             if (!link->error().empty()) throw std::runtime_error("link: " + link->error());
@@ -181,8 +273,21 @@ int main(int argc, char **argv) {
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<float> fm, pcm;
         uint64_t drive_commands = 0, drive_kinds[16] = {}; // the force feedback drive board's commands, by type
+        int previous_link = -1;
         for (uint64_t f = 0; f < frames; f++) {
             game.run_frame(script.at(game.board().frame()));
+            if (link_log && game.board().comm_board()) {
+                const auto *board = game.board().comm_board();
+                if (int(board->link()) != previous_link) {
+                    previous_link = int(board->link());
+                    std::fprintf(stderr, "m2run: frame %" PRIu64 " link=%d id=%d count=%d",
+                                 game.board().frame(), previous_link, board->id(), board->count());
+#ifdef M2_HUB_LINK
+                    if (hub) std::fprintf(stderr, " server=%s", hub->status().c_str());
+#endif
+                    std::fprintf(stderr, "\n");
+                }
+            }
             for (uint8_t c : std::exchange(game.board().io().drive_commands, {})) ++drive_commands, ++drive_kinds[c >> 4];
             if (native) { // the app's native audio path, frame by frame
                 const auto bytes = game.board().take_sound_bytes();
@@ -220,6 +325,10 @@ int main(int argc, char **argv) {
                     std::fwrite(game.screen().data(), 4, game.screen().size(), d);
                     std::fclose(d);
                 }
+            }
+            if (realtime) {
+                const auto elapsed = std::chrono::duration<double>(double(f + 1) / rt::GameLoop::kFrameHz);
+                std::this_thread::sleep_until(t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(elapsed));
             }
         }
         if (!save_nvram_dir.empty()) tools::save_nvram(game, save_nvram_dir);

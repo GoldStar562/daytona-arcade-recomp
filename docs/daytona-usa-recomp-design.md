@@ -322,8 +322,14 @@ ring. The implementation imported from MAME's m2comm simulation uses TCP,
 not the originally planned UDP. Each cabinet listens for the preceding one
 and connects to the next; frame synchronization is optional and off by
 default. Vita uses SceNet IPv4 with bounded non-blocking transmit queues
-and the same shared CommBoard protocol. LAN first; internet traversal is
-out of scope. The 1993 set does not support this Revision A link protocol.
+and the same shared CommBoard protocol. An optional desktop-only server mode
+assigns cabinet IDs and orders each cabinet's 0x1c0-byte contribution, then
+distributes those contributions to all cabinets for placement in ring order.
+The server does not simulate or validate race physics. This deliberately
+changes the network topology and is experimental; the original ring remains
+the default. Internet matchmaking and NAT traversal remain out of scope.
+The server protocol is unauthenticated and unencrypted; use a trusted network
+or VPN. The 1993 set does not support this Revision A link protocol.
 
 The Vita package can contain two native executables, one per recompiled ROM
 set. The options ROM selector replaces the current executable using

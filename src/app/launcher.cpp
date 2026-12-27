@@ -65,6 +65,7 @@ void apply_fullscreen_mode(SDL_Window *window, const std::string &key) {
 
 Launcher::Launcher(Config &cfg, SDL_Window *window) : cfg_(cfg), window_(window) {
     std::snprintf(link_next_buf_, sizeof link_next_buf_, "%s", cfg_.link_next.c_str());
+    std::snprintf(link_server_buf_, sizeof link_server_buf_, "%s", cfg_.link_server.c_str());
 #ifdef SDL_PLATFORM_ANDROID
     // Older mobile builds saved the picker result (content://...) directly.
     // Do not reopen such a URI during startup: Android's temporary document
@@ -490,23 +491,41 @@ Launcher::Result Launcher::draw(bool game_running, const Devices &devices) {
             ImGui::TextUnformatted("Link play (Experimental, Reset Required)");
             if (ImGui::Checkbox("Link to other cabinets", &cfg_.link)) cfg_.save();
             ImGui::BeginDisabled(!cfg_.link);
-            ImGui::SetNextItemWidth(200);
-            if (ImGui::InputInt("This cabinet's port", &cfg_.link_port, 0, 0)) {
-                cfg_.link_port = std::clamp(cfg_.link_port, 1, 65535);
-                cfg_.save();
+#ifndef M2_MOBILE
+            if (ImGui::Checkbox("Use link server (experimental)", &cfg_.link_server_mode)) cfg_.save();
+            if (cfg_.link_server_mode) {
+                ImGui::SetNextItemWidth(200);
+                if (ImGui::InputText("Server (host:port)", link_server_buf_, sizeof link_server_buf_)) {
+                    cfg_.link_server = link_server_buf_;
+                    cfg_.save();
+                }
+                ImGui::TextDisabled("All cabinets connect to the same server. Use a trusted network or VPN.\n"
+                                    "In test mode set one MASTER, the others SLAVE, and unique CAR NUMBERs.");
+            } else {
+#endif
+                ImGui::SetNextItemWidth(200);
+                if (ImGui::InputInt("This cabinet's port", &cfg_.link_port, 0, 0)) {
+                    cfg_.link_port = std::clamp(cfg_.link_port, 1, 65535);
+                    cfg_.save();
+                }
+                ImGui::SetNextItemWidth(200);
+                if (ImGui::InputText("Next cabinet (host:port)", link_next_buf_, sizeof link_next_buf_)) {
+                    cfg_.link_next = link_next_buf_;
+                    cfg_.save();
+                }
+                if (ImGui::Checkbox("Frame sync (every cabinet waits for the master)", &cfg_.link_framesync)) cfg_.save();
+#ifndef M2_MOBILE
             }
-            ImGui::SetNextItemWidth(200);
-            if (ImGui::InputText("Next cabinet (host:port)", link_next_buf_, sizeof link_next_buf_)) {
-                cfg_.link_next = link_next_buf_;
-                cfg_.save();
-            }
-            if (ImGui::Checkbox("Frame sync (every cabinet waits for the master)", &cfg_.link_framesync)) cfg_.save();
+#endif
             ImGui::EndDisabled();
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 640);
             ImGui::TextWrapped("Link: %s", link_status_.c_str());
             ImGui::PopTextWrapPos();
             ImGui::PopStyleColor();
+#ifndef M2_MOBILE
+            if (!cfg_.link_server_mode)
+#endif
             ImGui::TextDisabled("Cabinets link in a ring over the network (Wi-Fi or wired): each listens on its\n"
                                 "port and connects to the next; with two, each one's next is the other. Every\n"
                                 "computer can use the same port: e.g. 15112, and Next cabinet = the other\n"

@@ -231,6 +231,11 @@ saves), with port 15113 and next `127.0.0.1:15112`, and the first with port
 15112 and next `127.0.0.1:15113`. A firewall may ask to allow the
 connections.
 
+Desktop builds can alternatively use the experimental
+[server-mediated link](../README.md#server-mediated-link-desktop-experimental).
+Every cabinet connects to one self-hosted server rather than a ring; use a
+trusted network or VPN.
+
 To skip the launcher, tick **Skip launcher** on the Game tab: from then on
 the game starts straight away (Esc still brings the launcher back, where you
 can untick it). If the ROM set is missing or wrong, the launcher shows
