@@ -23,6 +23,7 @@
 #include "app/link_socket.h"
 #ifndef M2_MOBILE
 #include "app/hub_link.h"
+#include "app/online_settings.h"
 #endif
 #include "app/gpu/gpu_renderer.h"
 #include "app/launcher.h"
@@ -48,6 +49,7 @@
 #include <SDL3/SDL_main.h> // Windows: the WinMain entry point a WIN32 (GUI) program links against
 
 #include <algorithm>
+#include <array>
 #include <utility>
 #include <cstdio>
 #include <cstring>
@@ -216,7 +218,7 @@ int main(int argc, char **argv) {
     app::Config cfg;
     cfg.load();
     uint64_t max_frames = 0;
-    bool autostart = false;
+    bool autostart = false, online_mode = false;
     for (int i = 1; i < argc; i++) {
         if (!std::strcmp(argv[i], "--rom") && i + 1 < argc) cfg.rom_path = argv[++i];
         else if (!std::strcmp(argv[i], "--gpu") && i + 1 < argc) cfg.gpu = argv[++i];
@@ -230,7 +232,12 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--frames") && i + 1 < argc) max_frames = std::strtoull(argv[++i], nullptr, 10);
         else if (!std::strcmp(argv[i], "--fullscreen")) cfg.fullscreen = true;
         else if (!std::strcmp(argv[i], "--autostart")) autostart = true;
+        else if (!std::strcmp(argv[i], "--server-play")) online_mode = true;
         else if (!std::strcmp(argv[i], "--profile") && i + 1 < argc) ++i; // read above
+    }
+    if (online_mode && std::strcmp(M2_ROMSET, "daytona")) {
+        std::fprintf(stderr, "daytona: server launcher requires Revision A\n");
+        return 1;
     }
 
     // the name graphics overlays and drivers see (patches/sdl3: Vulkan's application name)
@@ -325,16 +332,32 @@ int main(int argc, char **argv) {
     SDL_GPUTexture *shown = screen; // the last frame's texture, and its scale
     int shown_scale = 1;
 
-    app::Launcher launcher(cfg, window);
+    app::Launcher launcher(cfg, window, online_mode);
     app::ForceFeedback ffb; // the drive board on the steering device
     std::unique_ptr<app::TcpLink> link; // link play (declared first: outlives the game, which holds it)
 #ifndef M2_MOBILE
     std::unique_ptr<app::HubLink> hub;
+    bool online_connecting = false, online_snapshot_valid = false;
+    app::CabinetSettings original_eeprom{};
+    std::array<uint8_t, 256> original_backup{};
 #endif
     std::unique_ptr<rt::GameLoop> game;
     const std::string eeprom_path = pref_file("ioboard_eeprom.bin"), backup_path = pref_file("backup_ram.bin");
     auto save_nv = [&] {
         if (!game) return;
+#ifndef M2_MOBILE
+        if (online_snapshot_valid) {
+            auto eeprom = game->board().io().eeprom;
+            auto backup = game->board().backup_ram();
+            if (!app::restore_online_cabinet(eeprom, backup, original_eeprom, original_backup)) {
+                std::fprintf(stderr, "daytona: cannot restore cabinet settings; saves were not written\n");
+                return;
+            }
+            save_file(eeprom_path, eeprom);
+            save_file(backup_path, backup);
+            return;
+        }
+#endif
         save_file(eeprom_path, game->board().io().eeprom);
         save_file(backup_path, game->board().backup_ram());
     };
@@ -346,7 +369,8 @@ int main(int argc, char **argv) {
         game.reset();
         link.reset();
 #ifndef M2_MOBILE
-        hub.reset();
+        if (!online_mode) hub.reset();
+        online_snapshot_valid = false;
 #endif
         have_audio = false;
         native_fault = false;
@@ -371,6 +395,31 @@ int main(int argc, char **argv) {
                 ? "native (experimental, 48000 Hz device clock; no reference sound board)" : "reference");
             load_file(eeprom_path, game->board().io().eeprom);
             load_file(backup_path, game->board().backup_ram());
+#ifndef M2_MOBILE
+            if (online_mode) {
+                if (!hub || !hub->assigned()) throw std::runtime_error("Server has not assigned this cabinet.");
+                original_eeprom = game->board().io().eeprom;
+                std::copy_n(game->board().backup_ram().begin(), original_backup.size(), original_backup.begin());
+                if (!app::valid_cabinet_settings(game->board().io().eeprom.data())) {
+                    for (int frame = 0; frame < 600 && !app::valid_cabinet_settings(game->board().io().eeprom.data()); ++frame)
+                        game->run_frame(rt::Inputs{});
+                    if (!app::valid_cabinet_settings(game->board().io().eeprom.data()))
+                        throw std::runtime_error("Could not initialize Revision A cabinet settings.");
+                    auto eeprom = game->board().io().eeprom;
+                    auto backup = game->board().backup_ram();
+                    game.reset();
+                    auto fresh_images = rt::import_rom_set(cfg.rom_path);
+                    game = std::make_unique<rt::GameLoop>(std::move(fresh_images), !native_active);
+                    game->board().io().eeprom = eeprom;
+                    game->board().backup_ram() = std::move(backup);
+                }
+                if (!app::configure_online_cabinet(game->board().io().eeprom, game->board().backup_ram(),
+                                                   hub->id() == 1, cfg.online_car))
+                    throw std::runtime_error("Could not configure Revision A cabinet settings.");
+                online_snapshot_valid = true;
+                game->board().set_hub_link(hub.get());
+            } else
+#endif
             if (cfg.link) { // link play: the communication board on TCP
 #ifndef M2_MOBILE
                 if (cfg.link_server_mode) {
@@ -410,8 +459,8 @@ int main(int argc, char **argv) {
     int reported_hardware = -1; // the renderer last reported (-1: none yet)
     // Skip launcher (saved) or --autostart: straight into the game when the ROM
     // set checks out; otherwise the launcher shows, with the reason.
-    if ((autostart || cfg.skip_launcher) && launcher.rom_ok() && start_game()) in_launcher = false;
-    else if ((autostart || cfg.skip_launcher) && launcher.other_game_ready())
+    if (!online_mode && (autostart || cfg.skip_launcher) && launcher.rom_ok() && start_game()) in_launcher = false;
+    else if (!online_mode && (autostart || cfg.skip_launcher) && launcher.other_game_ready())
         // The other set's archive (--rom, or the last one chosen): its game, which
         // follows its own Skip launcher unless --autostart was asked for.
         hand_over = true, hand_over_start = autostart, running = false;
@@ -502,6 +551,22 @@ int main(int argc, char **argv) {
                 in_launcher = true; // pause and show the launcher
             }
         }
+
+#ifndef M2_MOBILE
+        if (online_connecting && hub) {
+            hub->poll_lobby();
+            launcher.set_link_status(hub->status());
+            if (hub->failed()) {
+                launcher.set_error(hub->status());
+                hub.reset();
+                online_connecting = false;
+            } else if (hub->assigned()) {
+                online_connecting = false;
+                if (start_game()) in_launcher = false, have_frame = false;
+            }
+        }
+        launcher.set_online_connecting(online_connecting);
+#endif
 
 #ifdef M2_MOBILE
         if (in_launcher) touch.clear();
@@ -612,7 +677,14 @@ int main(int argc, char **argv) {
             }
             launcher.set_ffb_device(ffb.device_kind());
 #ifndef M2_MOBILE
-            launcher.set_link_status(link_status(game->board().comm_board(), link.get(), cfg, hub ? hub->status() : ""));
+            if (online_mode) {
+                const auto *board = game->board().comm_board();
+                launcher.set_link_status(board && board->link() == rt::CommBoard::Link::Up
+                    ? "linked as cabinet " + std::to_string(board->id()) + " of " + std::to_string(board->count())
+                    : hub ? hub->status() : "not connected");
+            } else {
+                launcher.set_link_status(link_status(game->board().comm_board(), link.get(), cfg, hub ? hub->status() : ""));
+            }
 #else
             launcher.set_link_status(link_status(game->board().comm_board(), link.get(), cfg, ""));
 #endif
@@ -694,6 +766,31 @@ int main(int argc, char **argv) {
             case app::Launcher::Resume: in_launcher = false; break;
             case app::Launcher::Quit: running = false; break;
             case app::Launcher::OtherGame: hand_over = hand_over_start = true, running = false; break;
+#ifndef M2_MOBILE
+            case app::Launcher::ConnectOnline:
+                save_nv();
+                native_audio.close();
+                audio.close();
+                game.reset();
+                link.reset();
+                hub.reset();
+                online_snapshot_valid = false;
+                launcher.set_error("");
+                hub = std::make_unique<app::HubLink>(cfg.link_server, cfg.online_car);
+                if (hub->failed()) {
+                    launcher.set_error(hub->status());
+                    hub.reset();
+                } else {
+                    online_connecting = true;
+                    launcher.set_link_status("connecting");
+                }
+                break;
+            case app::Launcher::CancelOnline:
+                hub.reset();
+                online_connecting = false;
+                launcher.set_link_status("not connected");
+                break;
+#endif
             default: break;
             }
 #ifdef M2_MOBILE
@@ -789,6 +886,9 @@ int main(int argc, char **argv) {
         if (SDL_Process *p = SDL_CreateProcess(c_args.data(), false)) SDL_DestroyProcess(p); // it carries on alone
         else std::fprintf(stderr, "daytona: could not start %s (%s)\n", launcher.other_game().c_str(), SDL_GetError());
     }
+#ifndef M2_MOBILE
+    launcher.detach_server();
+#endif
     SDL_Quit();
     return 0;
 }

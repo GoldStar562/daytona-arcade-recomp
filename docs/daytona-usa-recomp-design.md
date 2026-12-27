@@ -325,6 +325,11 @@ default. Vita uses SceNet IPv4 with bounded non-blocking transmit queues
 and the same shared CommBoard protocol. An optional desktop-only server mode
 assigns cabinet IDs and orders each cabinet's 0x1c0-byte contribution, then
 distributes those contributions to all cabinets for placement in ring order.
+The separate online launcher reserves a unique car number and cabinet ID;
+the first assigned player is master. The server waits for every game board
+to become ready before starting. Automatic and manual server clients cannot
+share a lobby. Revision A cabinet settings are changed in memory and their
+checksums updated, then the original cabinet fields are restored when saving.
 The server does not simulate or validate race physics. This deliberately
 changes the network topology and is experimental; the original ring remains
 the default. Internet matchmaking and NAT traversal remain out of scope.

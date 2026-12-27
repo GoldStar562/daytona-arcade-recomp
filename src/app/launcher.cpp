@@ -63,7 +63,9 @@ void apply_fullscreen_mode(SDL_Window *window, const std::string &key) {
         SDL_SetWindowFullscreenMode(window, nullptr); // borderless, at the desktop's mode
 }
 
-Launcher::Launcher(Config &cfg, SDL_Window *window) : cfg_(cfg), window_(window) {
+Launcher::Launcher(Config &cfg, SDL_Window *window, bool online_mode)
+    : cfg_(cfg), window_(window), online_mode_(online_mode) {
+    if (online_mode_) link_status_ = "not connected";
     std::snprintf(link_next_buf_, sizeof link_next_buf_, "%s", cfg_.link_next.c_str());
     std::snprintf(link_server_buf_, sizeof link_server_buf_, "%s", cfg_.link_server.c_str());
 #ifdef SDL_PLATFORM_ANDROID
@@ -255,8 +257,179 @@ bool Launcher::handle_event(const SDL_Event &e) {
     return e.type == SDL_EVENT_KEY_UP || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP || e.type == SDL_EVENT_JOYSTICK_BUTTON_UP;
 }
 
+void Launcher::draw_video_settings() {
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::TextUnformatted("Display");
+    static const char *apis[] = {"Automatic", "Vulkan", "Direct3D 12", "Metal"};
+    static const char *api_ids[] = {"", "vulkan", "direct3d12", "metal"};
+    int api = 0;
+    for (int i = 0; i < 4; i++)
+        if (cfg_.gpu == api_ids[i]) api = i;
+    ImGui::SetNextItemWidth(200);
+    if (ImGui::Combo("Graphics API (Restart Required)", &api, apis, 4)) {
+        cfg_.gpu = api_ids[api];
+        cfg_.save();
+    }
+    static const char *renderers[] = {"Software (exact)", "Hardware (Experimental)"};
+    int rd = cfg_.renderer == "hardware" ? 1 : 0;
+    ImGui::SetNextItemWidth(200);
+    if (ImGui::Combo("Renderer", &rd, renderers, 2)) {
+        cfg_.renderer = rd ? "hardware" : "software";
+        cfg_.save();
+    }
+    ImGui::TextDisabled("Software draws the 3D on the CPU, as the arcade board. Hardware uses the GPU:\n"
+                        "in development, close to but not yet pixel-exact.");
+    if (ImGui::Checkbox("Fullscreen", &cfg_.fullscreen)) {
+        SDL_SetWindowFullscreen(window_, cfg_.fullscreen);
+        cfg_.save();
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Hide mouse cursor in game", &cfg_.hide_cursor)) cfg_.save();
+    ImGui::SetItemTooltip("No mouse cursor while the game plays. It shows again whenever this\n"
+                          "launcher opens (Esc), and hides again on Resume.");
+    {   // exclusive fullscreen: the display's own modes, a custom 57.52 Hz one among them
+        int count = 0;
+        SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes(SDL_GetDisplayForWindow(window_), &count);
+        std::string preview = "Desktop (borderless)";
+        for (int i = 0; i < count; ++i)
+            if (mode_key(*modes[i]) == cfg_.fullscreen_mode) preview = mode_label(*modes[i]);
+        auto choose = [&](const std::string &key) {
+            cfg_.fullscreen_mode = key;
+            apply_fullscreen_mode(window_, key);
+            cfg_.save();
+        };
+        ImGui::SetNextItemWidth(200);
+        if (ImGui::BeginCombo("Fullscreen mode", preview.c_str())) {
+            if (ImGui::Selectable("Desktop (borderless)", cfg_.fullscreen_mode.empty())) choose("");
+            for (int i = 0; i < count; ++i) {
+                const std::string key = mode_key(*modes[i]);
+                ImGui::PushID(i);
+                if (ImGui::Selectable(mode_label(*modes[i]).c_str(), key == cfg_.fullscreen_mode)) choose(key);
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("Desktop: fullscreen at the desktop's resolution and refresh rate.\n"
+                              "A mode: exclusive fullscreen at that resolution and refresh rate, such as\n"
+                              "a 57.52 Hz mode made in the graphics driver's settings.");
+        SDL_free(modes);
+    }
+    ImGui::TextUnformatted("Frame pacing");
+    ImGui::SameLine();
+    ImGui::TextDisabled("(all off: the arcade's own speed on any display)");
+    if (ImGui::Checkbox("Smooth pacing on a 57.52 Hz display", &cfg_.pace_smooth)) cfg_.save();
+    ImGui::SetItemTooltip("On a display set to 57.52 Hz (or 115.05 Hz), one game frame per refresh (or two):\n"
+                          "no doubled or skipped frames. The speed stays the arcade's, within 1%%.\n"
+                          "No effect at other refresh rates.");
+    if (ImGui::Checkbox("Sync to display (changes the game's speed)", &cfg_.pace_sync_display)) cfg_.save();
+    ImGui::SetItemTooltip("Runs the game at a rate that divides evenly into your screen's refresh rate, so\n"
+                          "every frame is shown for the same time and motion is perfectly smooth. On 60, 120,\n"
+                          "180 and 240 Hz screens the game runs at 60 frames/s, about 4%% faster than the\n"
+                          "arcade (57.52), and with reference audio the sound plays slightly faster. No effect\n"
+                          "on screens like 144 Hz or 165 Hz, which can't evenly fit a rate close to the\n"
+                          "arcade's; on those, use VRR pacing if your monitor supports G-Sync or FreeSync.\n"
+                          "Off: the game always runs at the arcade's own speed.");
+    if (ImGui::Checkbox("VRR pacing (G-Sync / FreeSync)", &cfg_.pace_vrr)) cfg_.save();
+    ImGui::SetItemTooltip("For a variable-refresh display: each frame is held to exactly 1/57.52 s, so the\n"
+                          "display refreshes at the game's rate and every frame is shown for the same time.\n"
+                          "VRR has to be on in the display and the graphics driver; on a fixed-refresh\n"
+                          "display this looks like the default.");
+    ImGui::TextDisabled("Now: %s.", pacing_status_.c_str());
+    if (!online_mode_) {
+        if (ImGui::Checkbox("Skip launcher", &cfg_.skip_launcher)) cfg_.save();
+        ImGui::SameLine();
+        ImGui::TextDisabled("(starts the game straight away; Esc opens this launcher)");
+    }
+    static const char *draw_modes[] = {"Double buffered", "Single buffered", "Every third frame"};
+    ImGui::SetNextItemWidth(200);
+    int dm = std::clamp(cfg_.draw_mode, 0, 2);
+    if (ImGui::Combo("Draw mode", &dm, draw_modes, 3)) {
+        cfg_.draw_mode = dm;
+        cfg_.save();
+    }
+    ImGui::TextDisabled("Double buffered draws every frame, as the game does. Single buffered draws\n"
+                        "every 2nd frame, every third frame every 3rd: faster, the game itself is not slowed.");
+    static const char *supersampling[] = {"Off", "2x", "3x", "4x"};
+    ImGui::BeginDisabled(cfg_.renderer != "hardware");
+    ImGui::SetNextItemWidth(200);
+    int ss = std::clamp(cfg_.supersampling, 1, 4) - 1;
+    if (ImGui::Combo("Super sampling", &ss, supersampling, 4)) {
+        cfg_.supersampling = ss + 1;
+        cfg_.save();
+    }
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("Hardware renderer: the 3D drawn at 2 to 4 times the original resolution, with\n"
+                        "sharper textures; the window shows it scaled to fit, which smooths the edges.");
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::TextUnformatted("Enhancements");
+    static const char *aspects[] = {"Original (4:3)", "16:10", "16:9", "21:9"};
+    static const char *aspect_ids[] = {"", "16:10", "16:9", "21:9"};
+    int aspect = 0;
+    for (int i = 0; i < 4; i++)
+        if (cfg_.aspect == aspect_ids[i]) aspect = i;
+    ImGui::SetNextItemWidth(200);
+    if (ImGui::Combo("Widescreen", &aspect, aspects, 4)) {
+        cfg_.aspect = aspect_ids[aspect];
+        cfg_.save();
+    }
+    ImGui::BeginDisabled(cfg_.aspect.empty());
+    if (ImGui::Checkbox("HUD at the screen edges (Experimental)", &cfg_.hud_edges)) cfg_.save();
+    if (ImGui::Checkbox("Stretch tile background (Experimental)", &cfg_.stretch_backdrop)) cfg_.save();
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("Shows more of the scene at the sides. The HUD stays 4:3 in the centre, or its\n"
+                        "lap times, position and maps move out to the edges. In-game the sky at the\n"
+                        "sides is plain blue, or the game's sky picture stretched across the screen.");
+    static const char *distances[] = {"Shortest", "Shorter", "Default", "Further", "Furthest"};
+    ImGui::SetNextItemWidth(200);
+    int dd = std::clamp(cfg_.draw_distance, -2, 2);
+    if (ImGui::SliderInt("Draw distance", &dd, -2, 2, distances[dd + 2], ImGuiSliderFlags_AlwaysClamp)) {
+        cfg_.draw_distance = dd;
+        cfg_.save();
+    }
+    ImGui::TextDisabled("Scenery around the course. Widescreen also includes scenery beside the view.\n"
+                        "Shorter restricts the range; further adds trees and buildings, not road.");
+    const int scenery_width = 496 + 2 * rt::GameLoop::wide_margin(cfg_.aspect_ratio());
+    const uint32_t automatic_budget = rt::automatic_scenery_budget(scenery_width, cfg_.draw_distance);
+    int budget_mode = cfg_.draw_budget ? 1 : 0;
+    static const char *budget_modes[] = {"Automatic", "Custom"};
+    ImGui::SetNextItemWidth(200);
+    if (ImGui::Combo("Polygon budget", &budget_mode, budget_modes, 2)) {
+        cfg_.draw_budget = budget_mode ? automatic_budget : 0;
+        cfg_.save();
+    }
+    if (cfg_.draw_budget) {
+        int value = int(cfg_.draw_budget);
+        ImGui::SetNextItemWidth(200);
+        if (ImGui::InputInt("Custom allowance", &value, 500, 5000)) {
+            cfg_.draw_budget = uint32_t(std::clamp(value, 1, int(rt::kMaxSceneryBudget)));
+            cfg_.save();
+        }
+        ImGui::TextDisabled("Replaces the automatic allowance. Range: 1 to 1,000,000.\n"
+                            "Low values can omit scenery; high values can cost performance.");
+    } else {
+        ImGui::TextDisabled("Current allowance: %u. Scales with the wider view and respects draw distance.\n"
+                            "Resolution and super sampling do not change it.", automatic_budget);
+    }
+}
+
 Launcher::Result Launcher::draw(bool game_running, const Devices &devices) {
     SDL_Gamepad *pad = devices.pad;
+#ifndef M2_MOBILE
+    if (online_mode_) {
+        server_.poll();
+        if (use_local_server_ && server_.ready()) {
+            cfg_.link_server = "127.0.0.1:" + std::to_string(started_server_port_);
+            std::snprintf(link_server_buf_, sizeof link_server_buf_, "%s", cfg_.link_server.c_str());
+            cfg_.save();
+            use_local_server_ = false;
+        } else if (use_local_server_ && !server_.active()) {
+            use_local_server_ = false;
+        }
+    }
+#endif
     {
         std::lock_guard<std::mutex> g(dialog_mutex_);
         if (!dialog_result_.empty()) {
@@ -292,6 +465,92 @@ Launcher::Result Launcher::draw(bool game_running, const Devices &devices) {
 
     if (ImGui::BeginTabBar("tabs")) {
         if (ImGui::BeginTabItem("Game")) {
+            if (online_mode_) {
+                ImGui::Spacing();
+                ImGui::TextUnformatted("Revision A server play");
+                ImGui::SetNextItemWidth(-110);
+                if (ImGui::InputText("##online_rom", path_buf_, sizeof path_buf_, ImGuiInputTextFlags_EnterReturnsTrue)) {
+                    cfg_.rom_path = path_buf_;
+                    cfg_.save();
+                    check_rom();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Browse...", ImVec2(90, 0)) && !dialog_pending_) browse();
+                ImGui::TextWrapped("%s", rom_message_.c_str());
+                ImGui::BeginDisabled(online_connecting_);
+                ImGui::SetNextItemWidth(260);
+                if (ImGui::InputText("Server (host:port)", link_server_buf_, sizeof link_server_buf_)) {
+                    cfg_.link_server = link_server_buf_;
+                    cfg_.save();
+                }
+                const char *cars[] = {"1 - red", "2 - blue", "3 - yellow", "4 - green",
+                                      "5 - black", "6 - pink", "7 - light blue", "8 - orange"};
+                int car = cfg_.online_car - 1;
+                ImGui::SetNextItemWidth(160);
+                if (ImGui::Combo("Car number / color", &car, cars, 8)) {
+                    cfg_.online_car = car + 1;
+                    cfg_.save();
+                }
+                ImGui::EndDisabled();
+#ifndef M2_MOBILE
+                ImGui::Separator();
+                ImGui::TextUnformatted("Host a server");
+                ImGui::BeginDisabled(server_.active() || online_connecting_ || game_running);
+                ImGui::SetNextItemWidth(100);
+                if (ImGui::InputInt("Server port", &server_port_)) server_port_ = std::clamp(server_port_, 1, 65535);
+                ImGui::SetNextItemWidth(100);
+                if (ImGui::InputInt("Players (including you)", &server_players_))
+                    server_players_ = std::clamp(server_players_, 2, 8);
+                if (ImGui::Button("Start server")) {
+                    const char *base = SDL_GetBasePath();
+                    if (!base) {
+                        error_ = std::string("Cannot find server executable: ") + SDL_GetError();
+                    } else {
+#ifdef _WIN32
+                        const std::string executable = std::string(base) + "daytona_link_server.exe";
+#else
+                        const std::string executable = std::string(base) + "daytona_link_server";
+#endif
+                        started_server_port_ = server_port_;
+                        use_local_server_ = server_.start(executable, uint16_t(server_port_), server_players_,
+                                                          Config::pref_dir() + "daytona-server.log");
+                    }
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!server_.active());
+                if (ImGui::Button("Stop server")) {
+                    use_local_server_ = false;
+                    server_.stop();
+                }
+                ImGui::EndDisabled();
+                ImGui::TextWrapped("Server: %s", server_.status().c_str());
+                if (server_.active()) ImGui::Text("Server process ID: %lld", static_cast<long long>(server_.pid()));
+                ImGui::TextWrapped("The server stays running after closing this launcher. "
+                                   "Close its window or stop it here to disconnect all players.");
+                ImGui::TextWrapped("Other players need this computer's VPN or network address and the server port.");
+                ImGui::Separator();
+#endif
+                ImGui::TextWrapped("The server assigns master and slave automatically. Each player needs a different car number.");
+                ImGui::TextWrapped("Connection: %s", link_status_.c_str());
+                ImGui::TextDisabled("Use only on a trusted network or VPN; server traffic is not encrypted.");
+                if (!error_.empty()) ImGui::TextColored(ImVec4(1, 0.4f, 0.4f, 1), "%s", error_.c_str());
+                if (game_running && ImGui::Button("Resume", ImVec2(140, 40))) result = Resume;
+                if (game_running) ImGui::SameLine();
+                if (online_connecting_) {
+                    if (ImGui::Button("Cancel", ImVec2(140, 40))) result = CancelOnline;
+                } else {
+                    ImGui::BeginDisabled(!rom_ok_
+#ifndef M2_MOBILE
+                                         || (server_.active() && !server_.ready())
+#endif
+                    );
+                    if (ImGui::Button(game_running ? "Reconnect" : "Connect", ImVec2(140, 40))) result = ConnectOnline;
+                    ImGui::EndDisabled();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Quit", ImVec2(140, 40))) result = Quit;
+            } else {
             ImGui::Spacing();
             ImGui::TextUnformatted("ROM set");
 #ifdef SDL_PLATFORM_ANDROID
@@ -332,159 +591,7 @@ Launcher::Result Launcher::draw(bool game_running, const Devices &devices) {
                 ImGui::TreePop();
             }
 
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::TextUnformatted("Display");
-            static const char *apis[] = {"Automatic", "Vulkan", "Direct3D 12", "Metal"};
-            static const char *api_ids[] = {"", "vulkan", "direct3d12", "metal"};
-            int api = 0;
-            for (int i = 0; i < 4; i++)
-                if (cfg_.gpu == api_ids[i]) api = i;
-            ImGui::SetNextItemWidth(200);
-            if (ImGui::Combo("Graphics API (Restart Required)", &api, apis, 4)) {
-                cfg_.gpu = api_ids[api];
-                cfg_.save();
-            }
-            static const char *renderers[] = {"Software (exact)", "Hardware (Experimental)"};
-            int rd = cfg_.renderer == "hardware" ? 1 : 0;
-            ImGui::SetNextItemWidth(200);
-            if (ImGui::Combo("Renderer", &rd, renderers, 2)) {
-                cfg_.renderer = rd ? "hardware" : "software";
-                cfg_.save();
-            }
-            ImGui::TextDisabled("Software draws the 3D on the CPU, as the arcade board. Hardware uses the GPU:\n"
-                                "in development, close to but not yet pixel-exact.");
-            if (ImGui::Checkbox("Fullscreen", &cfg_.fullscreen)) {
-                SDL_SetWindowFullscreen(window_, cfg_.fullscreen);
-                cfg_.save();
-            }
-            ImGui::SameLine();
-            if (ImGui::Checkbox("Hide mouse cursor in game", &cfg_.hide_cursor)) cfg_.save();
-            ImGui::SetItemTooltip("No mouse cursor while the game plays. It shows again whenever this\n"
-                                  "launcher opens (Esc), and hides again on Resume.");
-            {   // exclusive fullscreen: the display's own modes, a custom 57.52 Hz one among them
-                int count = 0;
-                SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes(SDL_GetDisplayForWindow(window_), &count);
-                std::string preview = "Desktop (borderless)";
-                for (int i = 0; i < count; ++i)
-                    if (mode_key(*modes[i]) == cfg_.fullscreen_mode) preview = mode_label(*modes[i]);
-                auto choose = [&](const std::string &key) {
-                    cfg_.fullscreen_mode = key;
-                    apply_fullscreen_mode(window_, key);
-                    cfg_.save();
-                };
-                ImGui::SetNextItemWidth(200);
-                if (ImGui::BeginCombo("Fullscreen mode", preview.c_str())) {
-                    if (ImGui::Selectable("Desktop (borderless)", cfg_.fullscreen_mode.empty())) choose("");
-                    for (int i = 0; i < count; ++i) {
-                        const std::string key = mode_key(*modes[i]);
-                        ImGui::PushID(i);
-                        if (ImGui::Selectable(mode_label(*modes[i]).c_str(), key == cfg_.fullscreen_mode)) choose(key);
-                        ImGui::PopID();
-                    }
-                    ImGui::EndCombo();
-                }
-                ImGui::SetItemTooltip("Desktop: fullscreen at the desktop's resolution and refresh rate.\n"
-                                      "A mode: exclusive fullscreen at that resolution and refresh rate, such as\n"
-                                      "a 57.52 Hz mode made in the graphics driver's settings.");
-                SDL_free(modes);
-            }
-            ImGui::TextUnformatted("Frame pacing");
-            ImGui::SameLine();
-            ImGui::TextDisabled("(all off: the arcade's own speed on any display)");
-            if (ImGui::Checkbox("Smooth pacing on a 57.52 Hz display", &cfg_.pace_smooth)) cfg_.save();
-            ImGui::SetItemTooltip("On a display set to 57.52 Hz (or 115.05 Hz), one game frame per refresh (or two):\n"
-                                  "no doubled or skipped frames. The speed stays the arcade's, within 1%%.\n"
-                                  "No effect at other refresh rates.");
-            if (ImGui::Checkbox("Sync to display (changes the game's speed)", &cfg_.pace_sync_display)) cfg_.save();
-            ImGui::SetItemTooltip("Runs the game at a rate that divides evenly into your screen's refresh rate, so\n"
-                                  "every frame is shown for the same time and motion is perfectly smooth. On 60, 120,\n"
-                                  "180 and 240 Hz screens the game runs at 60 frames/s, about 4%% faster than the\n"
-                                  "arcade (57.52), and with reference audio the sound plays slightly faster. No effect\n"
-                                  "on screens like 144 Hz or 165 Hz, which can't evenly fit a rate close to the\n"
-                                  "arcade's; on those, use VRR pacing if your monitor supports G-Sync or FreeSync.\n"
-                                  "Off: the game always runs at the arcade's own speed.");
-            if (ImGui::Checkbox("VRR pacing (G-Sync / FreeSync)", &cfg_.pace_vrr)) cfg_.save();
-            ImGui::SetItemTooltip("For a variable-refresh display: each frame is held to exactly 1/57.52 s, so the\n"
-                                  "display refreshes at the game's rate and every frame is shown for the same time.\n"
-                                  "VRR has to be on in the display and the graphics driver; on a fixed-refresh\n"
-                                  "display this looks like the default.");
-            ImGui::TextDisabled("Now: %s.", pacing_status_.c_str());
-            if (ImGui::Checkbox("Skip launcher", &cfg_.skip_launcher)) cfg_.save();
-            ImGui::SameLine();
-            ImGui::TextDisabled("(starts the game straight away; Esc opens this launcher)");
-            static const char *draw_modes[] = {"Double buffered", "Single buffered", "Every third frame"};
-            ImGui::SetNextItemWidth(200);
-            int dm = std::clamp(cfg_.draw_mode, 0, 2);
-            if (ImGui::Combo("Draw mode", &dm, draw_modes, 3)) {
-                cfg_.draw_mode = dm;
-                cfg_.save();
-            }
-            ImGui::TextDisabled("Double buffered draws every frame, as the game does. Single buffered draws\n"
-                                "every 2nd frame, every third frame every 3rd: faster, the game itself is not slowed.");
-            static const char *supersampling[] = {"Off", "2x", "3x", "4x"};
-            ImGui::BeginDisabled(cfg_.renderer != "hardware");
-            ImGui::SetNextItemWidth(200);
-            int ss = std::clamp(cfg_.supersampling, 1, 4) - 1;
-            if (ImGui::Combo("Super sampling", &ss, supersampling, 4)) {
-                cfg_.supersampling = ss + 1;
-                cfg_.save();
-            }
-            ImGui::EndDisabled();
-            ImGui::TextDisabled("Hardware renderer: the 3D drawn at 2 to 4 times the original resolution, with\n"
-                                "sharper textures; the window shows it scaled to fit, which smooths the edges.");
-
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::TextUnformatted("Enhancements");
-            static const char *aspects[] = {"Original (4:3)", "16:10", "16:9", "21:9"};
-            static const char *aspect_ids[] = {"", "16:10", "16:9", "21:9"};
-            int aspect = 0;
-            for (int i = 0; i < 4; i++)
-                if (cfg_.aspect == aspect_ids[i]) aspect = i;
-            ImGui::SetNextItemWidth(200);
-            if (ImGui::Combo("Widescreen", &aspect, aspects, 4)) {
-                cfg_.aspect = aspect_ids[aspect];
-                cfg_.save();
-            }
-            ImGui::BeginDisabled(cfg_.aspect.empty());
-            if (ImGui::Checkbox("HUD at the screen edges (Experimental)", &cfg_.hud_edges)) cfg_.save();
-            if (ImGui::Checkbox("Stretch tile background (Experimental)", &cfg_.stretch_backdrop)) cfg_.save();
-            ImGui::EndDisabled();
-            ImGui::TextDisabled("Shows more of the scene at the sides. The HUD stays 4:3 in the centre, or its\n"
-                                "lap times, position and maps move out to the edges. In-game the sky at the\n"
-                                "sides is plain blue, or the game's sky picture stretched across the screen.");
-            static const char *distances[] = {"Shortest", "Shorter", "Default", "Further", "Furthest"};
-            ImGui::SetNextItemWidth(200);
-            int dd = std::clamp(cfg_.draw_distance, -2, 2);
-            if (ImGui::SliderInt("Draw distance", &dd, -2, 2, distances[dd + 2], ImGuiSliderFlags_AlwaysClamp)) {
-                cfg_.draw_distance = dd;
-                cfg_.save();
-            }
-            ImGui::TextDisabled("Scenery around the course. Widescreen also includes scenery beside the view.\n"
-                                "Shorter restricts the range; further adds trees and buildings, not road.");
-            const int scenery_width = 496 + 2 * rt::GameLoop::wide_margin(cfg_.aspect_ratio());
-            const uint32_t automatic_budget = rt::automatic_scenery_budget(scenery_width, cfg_.draw_distance);
-            int budget_mode = cfg_.draw_budget ? 1 : 0;
-            static const char *budget_modes[] = {"Automatic", "Custom"};
-            ImGui::SetNextItemWidth(200);
-            if (ImGui::Combo("Polygon budget", &budget_mode, budget_modes, 2)) {
-                cfg_.draw_budget = budget_mode ? automatic_budget : 0;
-                cfg_.save();
-            }
-            if (cfg_.draw_budget) {
-                int value = int(cfg_.draw_budget);
-                ImGui::SetNextItemWidth(200);
-                if (ImGui::InputInt("Custom allowance", &value, 500, 5000)) {
-                    cfg_.draw_budget = uint32_t(std::clamp(value, 1, int(rt::kMaxSceneryBudget)));
-                    cfg_.save();
-                }
-                ImGui::TextDisabled("Replaces the automatic allowance. Range: 1 to 1,000,000.\n"
-                                    "Low values can omit scenery; high values can cost performance.");
-            } else {
-                ImGui::TextDisabled("Current allowance: %u. Scales with the wider view and respects draw distance.\n"
-                                    "Resolution and super sampling do not change it.", automatic_budget);
-            }
+            draw_video_settings();
 
             ImGui::Spacing();
             ImGui::Separator();
@@ -566,6 +673,12 @@ Launcher::Result Launcher::draw(bool game_running, const Devices &devices) {
             }
             ImGui::SameLine();
             if (ImGui::Button("Quit", ImVec2(140, 40))) result = Quit;
+            }
+            ImGui::EndTabItem();
+        }
+
+        if (online_mode_ && ImGui::BeginTabItem("Video")) {
+            draw_video_settings();
             ImGui::EndTabItem();
         }
 

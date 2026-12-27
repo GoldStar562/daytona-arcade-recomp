@@ -54,6 +54,7 @@ struct Config {
     bool link_framesync = false;         // hold every cabinet to the master's frame
     bool link_server_mode = false;       // experimental server-mediated link
     std::string link_server = "127.0.0.1:15114";
+    int online_car = 1;                   // Revision A cabinet number and car color
     float ffb_strength = 0.7f; // force feedback (the drive board) on the steering device: 0 off .. 1
     bool ffb_invert = false;   // turn the wheel the other way
     bool ffb_log = false;      // log the force feedback device, failures and the commands (daytona.log on Windows)

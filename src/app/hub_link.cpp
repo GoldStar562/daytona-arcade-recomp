@@ -62,7 +62,7 @@ constexpr int kHeader = 4;
 constexpr int kStateSize = rt::HubTransport::kStateSize;
 constexpr int kStateMessage = kHeader + kStateSize;
 constexpr size_t kMaxQueue = 64 * 1024;
-constexpr uint8_t kHello = 1, kStart = 2, kState = 3;
+constexpr uint8_t kHello = 1, kStart = 2, kState = 3, kAssigned = 4, kReady = 5, kReject = 6;
 constexpr uint8_t kVersion = 1;
 using Clock = std::chrono::steady_clock;
 
@@ -144,7 +144,7 @@ struct Connection {
     // Unknown message types are rejected even if a partial message is present.
     int message_size() const {
         if (in.empty()) return 0;
-        if (in[0] != kHello && in[0] != kStart && in[0] != kState) return -1;
+        if (in[0] < kHello || in[0] > kReject) return -1;
         const int size = in[0] == kState ? kStateMessage : kHeader;
         return in.size() >= size_t(size) ? size : 0;
     }
@@ -157,7 +157,8 @@ struct HubLink::Impl {
     Connection connection;
     std::string host, port, status = "waiting for server";
     bool valid = false, connecting = false, connected = false, started = false, dead = false;
-    int cabinet_id = 0, cabinets = 0, role_sent = 0;
+    int cabinet_id = 0, cabinets = 0, role_sent = 0, car_number = 0;
+    bool assigned = false, game_ready_sent = false;
     struct Endpoint { sockaddr_storage address{}; socklen_t length = 0; int family = 0, type = 0, protocol = 0; };
     std::vector<Endpoint> endpoints;
     size_t address_attempt = 0;
@@ -165,7 +166,12 @@ struct HubLink::Impl {
     struct State { int id; std::array<uint8_t, kStateSize> data; };
     std::deque<State> states;
 
-    explicit Impl(const std::string &address) {
+    explicit Impl(const std::string &address, int car) : car_number(car) {
+        if (car < 0 || car > 8) {
+            dead = true;
+            status = "car number must be between 1 and 8";
+            return;
+        }
         valid = net_init() && parse_address(address, host, port);
         if (!valid) {
             dead = true;
@@ -237,7 +243,7 @@ struct HubLink::Impl {
         }
         if (connection.socket == kInvalid) retry_later("waiting for server");
     }
-    void poll(bool master) {
+    void poll(bool master, bool game_ready) {
         if (dead) return;
         if (connection.socket == kInvalid && Clock::now() >= retry) connect();
         if (connecting) {
@@ -257,14 +263,19 @@ struct HubLink::Impl {
             } else if (Clock::now() >= connect_deadline) retry_later("server connection timed out");
         }
         if (!connected) return;
-        const int role = master ? 1 : 2;
+        const int role = car_number ? 3 : (master ? 1 : 2);
         if (role != role_sent) {
-            const uint8_t hello[kHeader] = {kHello, uint8_t(role), kVersion, 0};
+            const uint8_t hello[kHeader] = {kHello, uint8_t(role), kVersion, uint8_t(car_number)};
             if (!connection.queue(hello, sizeof hello)) { fail("server send queue full"); return; }
             role_sent = role;
         }
+        if (car_number && assigned && game_ready && !game_ready_sent) {
+            const uint8_t ready[kHeader] = {kReady, 0, 0, 0};
+            if (!connection.queue(ready, sizeof ready)) { fail("server send queue full"); return; }
+            game_ready_sent = true;
+        }
         if (!connection.flush() || !connection.receive()) {
-            if (started) fail("server disconnected or stopped receiving data");
+            if (started || assigned) fail("server disconnected or stopped receiving data");
             else retry_later("waiting for server");
             return;
         }
@@ -273,7 +284,18 @@ struct HubLink::Impl {
             if (size < 0) { fail("invalid message from server"); return; }
             if (!size) break;
             const uint8_t *p = connection.in.data();
-            if (p[0] == kStart && !started && p[1] >= 1 && p[1] <= p[2] && p[2] >= 2 && p[2] <= 8 && p[3] == 0) {
+            if (p[0] == kAssigned && car_number && !assigned && p[1] >= 1 && p[1] <= p[2] &&
+                p[2] >= 2 && p[2] <= 8 && p[3] == car_number) {
+                cabinet_id = p[1];
+                cabinets = p[2];
+                assigned = true;
+                status = "cabinet assigned; starting game";
+            } else if (p[0] == kReject && car_number && p[2] == 0 && p[3] == 0) {
+                fail(p[1] == 1 ? "car number is already in use" : "incompatible lobby mode");
+                return;
+            } else if (p[0] == kStart && !started && p[1] >= 1 && p[1] <= p[2] &&
+                       p[2] >= 2 && p[2] <= 8 && p[3] == 0 &&
+                       (!car_number || (assigned && p[1] == cabinet_id && p[2] == cabinets))) {
                 cabinet_id = p[1];
                 cabinets = p[2];
                 started = true;
@@ -293,18 +315,22 @@ struct HubLink::Impl {
             fail("server stopped delivering cabinet updates");
             return;
         }
-        if (!started) status = "connected; waiting for cabinets and one master";
+        if (!started && !assigned) status = "connected; waiting for cabinets and one master";
     }
 };
 
-HubLink::HubLink(const std::string &address) : impl_(std::make_unique<Impl>(address)) {}
+HubLink::HubLink(const std::string &address, int car_number) : impl_(std::make_unique<Impl>(address, car_number)) {}
 HubLink::~HubLink() = default;
-void HubLink::poll(bool master) { impl_->poll(master); }
+void HubLink::poll(bool master) { impl_->poll(master, true); }
+void HubLink::poll_lobby() { impl_->poll(false, false); }
+bool HubLink::assigned() const { return impl_->assigned && !impl_->dead; }
 void HubLink::reset() {
+    if (impl_->car_number && impl_->assigned && !impl_->started && !impl_->dead) return;
     impl_->connection.close();
     impl_->connecting = impl_->connected = impl_->started = false;
     impl_->dead = !impl_->valid;
     impl_->cabinet_id = impl_->cabinets = impl_->role_sent = 0;
+    impl_->assigned = impl_->game_ready_sent = false;
     impl_->states.clear();
     impl_->retry = Clock::now();
     impl_->status = impl_->valid ? "waiting for server" : "invalid server address or network initialization failed";
@@ -336,7 +362,14 @@ int HubLink::read_state(int &id, uint8_t *state) {
 }
 
 struct HubServer::Impl {
-    struct Peer { Connection connection; int role = 0, id = 0; uint64_t updates = 0; Clock::time_point last_state; };
+    struct Peer {
+        Connection connection;
+        std::string address;
+        int role = 0, id = 0, car = 0;
+        bool game_ready = false, rejected = false;
+        uint64_t updates = 0;
+        Clock::time_point last_state;
+    };
     NativeSocket listener = kInvalid;
     std::vector<Peer> peers;
     int expected;
@@ -408,7 +441,9 @@ struct HubServer::Impl {
     }
     void accept_peers() {
         for (;;) {
-            NativeSocket s = ::accept(listener, nullptr, nullptr);
+            sockaddr_storage remote{};
+            socklen_t remote_len = sizeof remote;
+            NativeSocket s = ::accept(listener, reinterpret_cast<sockaddr *>(&remote), &remote_len);
             if (s == kInvalid) {
                 if (!pending(socket_error())) error = "server accept failed";
                 return;
@@ -424,20 +459,33 @@ struct HubServer::Impl {
             }
             Peer peer;
             peer.connection.socket = s;
+            char address[NI_MAXHOST];
+            if (getnameinfo(reinterpret_cast<const sockaddr *>(&remote), remote_len, address, sizeof address,
+                            nullptr, 0, NI_NUMERICHOST) == 0) {
+                peer.address = address;
+                if (peer.address.compare(0, 7, "::ffff:") == 0) peer.address.erase(0, 7);
+            } else {
+                peer.address = "(address unavailable)";
+                std::fprintf(stderr, "link server: cannot read cabinet address\n");
+            }
             peers.push_back(std::move(peer));
         }
     }
     bool start_if_ready() {
         if (started || int(peers.size()) != expected) return true;
-        int masters = 0;
+        int masters = 0, automatic = 0;
         for (const auto &p : peers) {
             if (!p.role) return true;
             if (p.role == 1) ++masters;
+            if (p.role == 3) {
+                ++automatic;
+                if (!p.game_ready) return true;
+            }
         }
-        if (masters != 1) return true;
+        if (automatic != expected && masters != 1) return true;
         int next = 2;
         for (auto &p : peers) {
-            p.id = p.role == 1 ? 1 : next++;
+            if (!automatic) p.id = p.role == 1 ? 1 : next++;
             p.last_state = Clock::now();
         }
         for (auto &p : peers) {
@@ -453,6 +501,12 @@ struct HubServer::Impl {
         accept_peers();
         if (!error.empty()) return;
         for (auto &p : peers) {
+            if (p.rejected) {
+                if (!p.connection.flush() || !p.connection.receive() ||
+                    Clock::now() - p.connection.progress > std::chrono::seconds(2))
+                    p.connection.close();
+                continue;
+            }
             if (!p.connection.flush() || !p.connection.receive()) {
                 end_session("cabinet disconnected or stalled"); return;
             }
@@ -461,9 +515,35 @@ struct HubServer::Impl {
                 if (size < 0) { end_session("invalid cabinet message"); return; }
                 if (!size) break;
                 const uint8_t *msg = p.connection.in.data();
-                if (msg[0] == kHello && msg[1] >= 1 && msg[1] <= 2 && msg[2] == kVersion && msg[3] == 0) {
+                if (msg[0] == kHello && msg[1] >= 1 && msg[1] <= 3 && msg[2] == kVersion &&
+                    ((msg[1] == 3 && msg[3] >= 1 && msg[3] <= 8) || (msg[1] != 3 && msg[3] == 0))) {
                     if (started && p.role != msg[1]) { end_session("cabinet changed role during session"); return; }
-                    p.role = msg[1];
+                    if (p.role == 3 && (msg[1] != 3 || p.car != msg[3])) {
+                        end_session("cabinet changed lobby settings"); return;
+                    }
+                    bool mixed = false, duplicate = false;
+                    for (const auto &other : peers) {
+                        if (&other == &p || !other.role || other.rejected) continue;
+                        mixed |= (other.role == 3) != (msg[1] == 3);
+                        duplicate |= msg[1] == 3 && other.car == msg[3];
+                    }
+                    if (mixed || duplicate) {
+                        const uint8_t reject[kHeader] = {kReject, uint8_t(duplicate ? 1 : 2), 0, 0};
+                        if (!p.connection.queue(reject, sizeof reject)) { p.connection.close(); }
+                        p.rejected = true;
+                    } else if (!p.role && msg[1] == 3) {
+                        p.role = 3;
+                        p.car = msg[3];
+                        for (int id = 1; id <= expected; ++id) {
+                            const bool taken = std::any_of(peers.begin(), peers.end(),
+                                [id](const Peer &other) { return !other.rejected && other.id == id; });
+                            if (!taken) { p.id = id; break; }
+                        }
+                        const uint8_t assignment[kHeader] = {kAssigned, uint8_t(p.id), uint8_t(expected), uint8_t(p.car)};
+                        if (!p.connection.queue(assignment, sizeof assignment)) { end_session("cannot queue assignment"); return; }
+                    } else p.role = msg[1];
+                } else if (msg[0] == kReady && !started && p.role == 3 && msg[1] == 0 && msg[2] == 0 && msg[3] == 0) {
+                    p.game_ready = true;
                 } else if (msg[0] == kState && started && msg[1] == 0 && msg[2] == 0 && msg[3] == 0) {
                     p.last_state = Clock::now();
                     ++p.updates;
@@ -478,8 +558,12 @@ struct HubServer::Impl {
                     }
                 } else { end_session("unexpected cabinet message"); return; }
                 p.connection.consume(size);
+                if (p.rejected) break;
             }
         }
+        peers.erase(std::remove_if(peers.begin(), peers.end(), [](const Peer &p) {
+            return p.rejected && p.connection.socket == kInvalid;
+        }), peers.end());
         if (started) {
             for (const auto &p : peers) {
                 if (Clock::now() - p.last_state > std::chrono::seconds(3)) {
@@ -498,5 +582,21 @@ HubServer::~HubServer() = default;
 void HubServer::poll() { impl_->poll(); }
 const std::string &HubServer::error() const { return impl_->error; }
 uint16_t HubServer::port() const { return impl_->listen_port; }
+std::vector<HubServer::Player> HubServer::players() const {
+    std::vector<Player> result;
+    for (const auto &p : impl_->peers) {
+        if (p.rejected) continue;
+        Player player;
+        player.address = p.address;
+        player.cabinet = p.id;
+        player.car = p.car;
+        if (p.role == 1 || (p.role == 3 && p.id == 1)) player.role = Player::Role::Master;
+        else if (p.role == 2 || (p.role == 3 && p.id > 1)) player.role = Player::Role::Slave;
+        player.ready = impl_->started || p.game_ready;
+        result.push_back(std::move(player));
+    }
+    return result;
+}
+bool HubServer::started() const { return impl_->started; }
 
 } // namespace app

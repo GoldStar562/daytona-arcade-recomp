@@ -114,16 +114,40 @@ Alternatively, run one server on a computer all players can reach:
 cmake --build build --config Release --target daytona_link_server
 ```
 
-Run `build\Release\daytona_link_server.exe 15114 4` on Windows with Visual
-Studio, or `./build/daytona_link_server 15114 4` with a single-configuration
-build on Linux or macOS.
-The arguments are the TCP port and the exact number of cabinets (2-8). Each
-player enables **Link to other cabinets** and **Use link server**, enters the
-same server `host:port`, and resets. Set one game's LINK ID to MASTER, the
-others to SLAVE, and use distinct CAR NUMBERs as above. The server waits for
-all cabinets and exactly one master. A disconnect or three seconds without an
-update ends the session for everyone; reset the cabinets to reconnect. The
-server can host one session at a time.
+To host from the online launcher, choose the TCP port and exact player count
+(2-8, including yourself), then click **Start server**. Once it is listening,
+the host's server address changes to `127.0.0.1` and that port. Other players
+must enter the host's network or VPN address and the same port. Allow incoming
+TCP traffic through the host's firewall; internet hosting may require router
+port forwarding. A VPN is recommended.
+
+The server opens its own window listing connected network addresses, cabinet
+roles, and car numbers. It shows addresses rather than usernames; car numbers
+are unavailable for older manual clients. The server continues running when
+the launcher closes. Close the server window to stop it, or use **Stop server**
+in the launcher that started it. Closing the server disconnects all players.
+Server errors are logged to `daytona-server.log` in the game's settings folder.
+
+Alternatively, run `build\Release\daytona_link_server.exe 15114 4` on Windows
+with Visual Studio, or `./build/daytona_link_server 15114 4` with a
+single-configuration build on Linux or macOS. The arguments are the TCP port
+and exact number of cabinets. Add `--gui` for the server window; omit it for
+headless operation.
+
+Each player starts `build\Release\daytona-online.exe` (or
+`./build/daytona-online`), selects their Revision A ROM, enters the server's
+`host:port`, chooses a car number/color, and clicks **Connect**. The first
+player becomes master automatically; the others become slaves. Car numbers
+must be unique: the server rejects a duplicate so that player can choose
+another. The **Video** tab contains the same display and graphics settings as
+the regular launcher. The game applies the cabinet settings for the session
+without changing the player's saved cabinet settings. The server waits for all
+games to be ready. A disconnect or three seconds without an update ends the session for
+everyone; reconnect to play again. The server can host one session at a time.
+
+The original manual server setup remains available in the normal launcher.
+Use either automatic or manual setup for every player in a session; do not mix
+them. All automatic players and the server must use this updated version.
 
 The server orders and distributes the cabinets' state; the game still
 simulates each car locally, so this is not authoritative race physics or

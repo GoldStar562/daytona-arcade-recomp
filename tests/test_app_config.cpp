@@ -16,6 +16,7 @@ int main() {
     original.draw_budget = 5000;
     original.link_server_mode = true;
     original.link_server = "example.test:15114";
+    original.online_car = 4;
     std::ostringstream output;
     original.write(output);
     app::Config loaded;
@@ -25,6 +26,10 @@ int main() {
           "custom budget independent of aspect and distance survives save/load");
     check(loaded.link_server_mode && loaded.link_server == "example.test:15114",
           "server link settings survive save/load");
+    check(loaded.online_car == 4, "online car selection survives save/load");
+    std::istringstream invalid_car("online_car=99\n");
+    loaded.read(invalid_car);
+    check(loaded.online_car == 8, "saved online car number is bounded");
     std::istringstream automatic("draw_budget=0\naspect=21:9\n");
     loaded.read(automatic);
     check(loaded.draw_budget == 0 && loaded.aspect_ratio() == 21.0 / 9.0, "return to Automatic survives load");

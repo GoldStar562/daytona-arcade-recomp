@@ -1,5 +1,20 @@
 # Handoff
 
+## Online launcher (2026-12-27)
+
+`daytona-online` starts Revision A with a dedicated server-play screen. Players
+choose the server and car number/color; the first assigned cabinet is master.
+The server rejects duplicate car numbers and mixed manual/automatic lobbies.
+It reserves identities before game startup and starts only when all boards are
+ready. Online cabinet settings are applied in memory using the Revision A
+settings checksum; normal cabinet settings are restored when saving.
+
+Windows validation: the GUI connected to a headless second cabinet, and two
+headless Revision A games reached a two-car race with automatically assigned
+roles and cars 4 and 2, using 25 ms simulated latency per server direction.
+Clang and MSVC hub tests cover duplicate numbers and compatibility with manual
+lobbies. Actual WAN/jitter/loss and a complete race remain untested.
+
 ## Server-mediated link play (2026-12-27)
 
 Desktop Revision A has an opt-in server mode beside the unchanged TCP ring.

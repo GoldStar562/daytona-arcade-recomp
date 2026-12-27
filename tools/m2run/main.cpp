@@ -6,7 +6,7 @@
 //         [--aspect W:H [--hud-edges] [--stretch-backdrop]] [--draw-distance N] [--frame-skip N]
 //         [--dump-from FRAME] [--native-audio-check] [--nvram DIR] [--save-nvram DIR]
 //         [--link-listen PORT --link-next HOST:PORT [--link-sync]]
-//         [--link-server HOST:PORT] [--realtime] [--link-log] [--link-delay MS]
+//         [--link-server HOST:PORT] [--online-car 1..8] [--realtime] [--link-log] [--link-delay MS]
 //         [--draw-budget N] [--draw-order-only] [--original-selection] [--scenery-log FILE]
 //
 // --draw-budget is an override independent of --draw-distance:
@@ -46,6 +46,7 @@
 #include "app/link_socket.h"
 #ifdef M2_HUB_LINK
 #include "app/hub_link.h"
+#include "app/online_settings.h"
 #endif
 
 #include <algorithm>
@@ -158,7 +159,7 @@ int main(int argc, char **argv) {
     const uint64_t frames = std::strtoull(argv[2], nullptr, 10);
     std::string dump_dir, inputs_path, wav_path, nvram_dir, save_nvram_dir, link_next, link_server, scenery_log_path;
     int link_listen = 0;
-    int link_delay = 0;
+    int link_delay = 0, online_car = 0;
     bool link_sync = false, native_check = false, realtime = false, link_log = false;
     uint64_t every = 0, dump_from = 0;
     double aspect = 0;
@@ -166,7 +167,8 @@ int main(int argc, char **argv) {
     bool hud_edges = false, stretch_backdrop = false, original_selection = false;
     uint32_t draw_budget = 0;
     for (int i = 3; i < argc; i++) {
-        if ((!std::strcmp(argv[i], "--draw-budget") || !std::strcmp(argv[i], "--link-delay")) && i + 1 == argc) {
+        if ((!std::strcmp(argv[i], "--draw-budget") || !std::strcmp(argv[i], "--link-delay") ||
+             !std::strcmp(argv[i], "--online-car")) && i + 1 == argc) {
             std::fprintf(stderr, "m2run: %s needs a value\n", argv[i]);
             return 2;
         }
@@ -194,6 +196,15 @@ int main(int argc, char **argv) {
         else if (!std::strcmp(argv[i], "--link-listen")) link_listen = std::atoi(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--link-next")) link_next = argv[i + 1];
         else if (!std::strcmp(argv[i], "--link-server")) link_server = argv[i + 1];
+        else if (!std::strcmp(argv[i], "--online-car")) {
+            char *end = nullptr;
+            const long car = std::strtol(argv[i + 1], &end, 10);
+            if (!argv[i + 1][0] || !end || *end || car < 1 || car > 8) {
+                std::fprintf(stderr, "m2run: --online-car must be 1..8\n");
+                return 2;
+            }
+            online_car = int(car);
+        }
         else if (!std::strcmp(argv[i], "--link-delay")) {
             char *end = nullptr;
             const long delay = std::strtol(argv[i + 1], &end, 10);
@@ -240,14 +251,36 @@ int main(int argc, char **argv) {
         std::unique_ptr<app::TcpLink> link;
         if (link_delay && (link_server.empty() || !realtime))
             throw std::runtime_error("--link-delay needs --link-server and --realtime");
+        if (online_car && (link_server.empty() || std::strcmp(M2_ROMSET, "daytona")))
+            throw std::runtime_error("--online-car needs a Revision A build and --link-server");
         if (!link_server.empty() && (link_listen > 0 || !link_next.empty() || link_sync))
             throw std::runtime_error("--link-server cannot be combined with ring link options");
 #ifdef M2_HUB_LINK
         std::unique_ptr<app::HubLink> hub;
         std::unique_ptr<DelayedHub> delayed_hub;
         if (!link_server.empty()) {
-            hub = std::make_unique<app::HubLink>(link_server);
+            hub = std::make_unique<app::HubLink>(link_server, online_car);
             if (hub->failed()) throw std::runtime_error("link server: " + hub->status());
+            if (online_car) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (!hub->assigned() && !hub->failed() && std::chrono::steady_clock::now() < deadline) {
+                    hub->poll_lobby();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (!hub->assigned()) throw std::runtime_error("link server: " + hub->status());
+                if (!app::valid_cabinet_settings(game.board().io().eeprom.data())) {
+                    rt::GameLoop initial(dir, false);
+                    if (!nvram_dir.empty()) tools::load_nvram(initial, nvram_dir);
+                    for (int frame = 0; frame < 600 && !app::valid_cabinet_settings(initial.board().io().eeprom.data()); ++frame)
+                        initial.run_frame(rt::Inputs{});
+                    game.board().io().eeprom = initial.board().io().eeprom;
+                    game.board().backup_ram() = initial.board().backup_ram();
+                }
+                if (!app::configure_online_cabinet(game.board().io().eeprom, game.board().backup_ram(),
+                                                   hub->id() == 1, online_car))
+                    throw std::runtime_error("could not configure online cabinet");
+                std::fprintf(stderr, "m2run: assigned cabinet %d, car %d\n", hub->id(), online_car);
+            }
             if (link_delay) {
                 delayed_hub = std::make_unique<DelayedHub>(*hub, link_delay);
                 game.board().set_hub_link(delayed_hub.get());

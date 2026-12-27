@@ -11,6 +11,10 @@
 
 #include <SDL3/SDL.h>
 
+#ifndef M2_MOBILE
+#include "app/server_process.h"
+#endif
+
 #include <map>
 #include <mutex>
 #include <string>
@@ -33,9 +37,9 @@ const char *set_label(const std::string &set); // "Deluxe '93", "Revision A (199
 
 class Launcher {
 public:
-    Launcher(Config &cfg, SDL_Window *window);
+    Launcher(Config &cfg, SDL_Window *window, bool online_mode = false);
 
-    enum Result { Stay, StartGame, Resume, Reset, Quit, OtherGame }; // OtherGame: start the other set's game
+    enum Result { Stay, StartGame, Resume, Reset, Quit, OtherGame, ConnectOnline, CancelOnline };
     // Returns true if the event was consumed (binding capture).
     bool handle_event(const SDL_Event &e);
     // Draw the interface (between ImGui::NewFrame and ImGui::Render).
@@ -50,15 +54,21 @@ public:
     void set_error(const std::string &e) { error_ = e; }
     void set_ffb_device(const char *kind) { ffb_device_ = kind; } // what force feedback is playing on
     void set_link_status(const std::string &s) { link_status_ = s; } // link play, for the Game tab
+    void set_online_connecting(bool connecting) { online_connecting_ = connecting; }
     void set_pacing_status(const std::string &s) { pacing_status_ = s; } // frame pacing now, for the Game tab
+#ifndef M2_MOBILE
+    void detach_server() { server_.detach(); }
+#endif
 
 private:
     void check_rom();
     void browse();
+    void draw_video_settings();
     static void SDLCALL dialog_done(void *self, const char *const *files, int filter);
 
     Config &cfg_;
     SDL_Window *window_;
+    bool online_mode_ = false, online_connecting_ = false;
     std::vector<rt::RomCheck> checks_;
     bool rom_ok_ = false;
     std::string rom_message_, error_;
@@ -69,6 +79,11 @@ private:
     char link_next_buf_[256] = {};
     char link_server_buf_[256] = {};
     char path_buf_[1024] = {};
+#ifndef M2_MOBILE
+    ServerProcess server_;
+    int server_port_ = 15114, server_players_ = 2, started_server_port_ = 0;
+    bool use_local_server_ = false;
+#endif
 
     std::mutex dialog_mutex_;
     std::string dialog_result_;

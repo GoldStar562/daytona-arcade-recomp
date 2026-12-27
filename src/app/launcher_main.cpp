@@ -42,6 +42,9 @@ bool built(const std::string &path) {
 
 int main(int argc, char **argv) {
     const std::string deluxe = beside("daytona-93"), revision_a = beside("daytona-rev");
+#ifdef M2_ONLINE_LAUNCHER
+    std::string game = revision_a;
+#else
     std::string game = built(deluxe) ? deluxe : revision_a;
     for (int i = 1; i + 1 < argc; i++)
         if (!std::strcmp(argv[i], "--rom")) { // an archive named: its set's game
@@ -55,14 +58,22 @@ int main(int argc, char **argv) {
                 // not an archive it can read: the game says why
             }
         }
+#endif
     if (!built(game)) {
+#ifdef M2_ONLINE_LAUNCHER
+        const char *message = "Revision A is not built beside this launcher. Put daytona.zip in roms/ and run setup again.";
+#else
         const char *message = "No game is built yet. Put your ROM set in roms/ (daytona93.zip or daytona.zip, or .7z) "
                               "and run setup again.";
+#endif
         std::fprintf(stderr, "daytona: %s\n", message);
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Daytona USA", message, nullptr);
         return 1;
     }
     std::vector<const char *> args{game.c_str()};
+#ifdef M2_ONLINE_LAUNCHER
+    args.push_back("--server-play");
+#endif
     for (int i = 1; i < argc; i++) args.push_back(argv[i]);
     args.push_back(nullptr);
 #ifndef _WIN32

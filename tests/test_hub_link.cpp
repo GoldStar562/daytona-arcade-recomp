@@ -1,4 +1,5 @@
 #include "app/hub_link.h"
+#include "app/online_settings.h"
 #include "runtime/comm_board.h"
 
 #include <algorithm>
@@ -133,6 +134,131 @@ void simulated_latency(int count, int one_way) {
     if (count == 8) std::printf("simulated 8 cabinets, %d ms per link: worst update age %d ms\n", one_way, worst);
 }
 
+void automatic_lobby() {
+    app::HubServer server(0, 2);
+    check(server.error().empty(), "automatic lobby server starts");
+    if (!server.error().empty()) return;
+    const std::string address = "127.0.0.1:" + std::to_string(server.port());
+    app::HubLink first(address, 4), duplicate(address, 4), second(address, 2);
+    auto wait = [&](auto condition, auto step) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!condition() && std::chrono::steady_clock::now() < deadline) {
+            step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    wait([&] { return first.assigned(); }, [&] { first.poll_lobby(); server.poll(); });
+    check(first.assigned() && first.id() == 1, "first automatic player is assigned master");
+    auto players = server.players();
+    check(players.size() == 1 && players[0].address == "127.0.0.1" &&
+          players[0].cabinet == 1 && players[0].car == 4 &&
+          players[0].role == app::HubServer::Player::Role::Master && !players[0].ready,
+          "server reports the first player's address, role and car");
+    wait([&] { return duplicate.failed(); }, [&] {
+        first.poll_lobby(); duplicate.poll_lobby(); server.poll();
+    });
+    check(duplicate.failed() && duplicate.status() == "car number is already in use",
+          "duplicate car number is explicitly rejected");
+    wait([&] { return second.assigned(); }, [&] {
+        first.poll_lobby(); second.poll_lobby(); server.poll();
+    });
+    check(second.assigned() && second.id() == 2, "next automatic player is assigned slave");
+    players = server.players();
+    check(players.size() == 2 && players[1].cabinet == 2 && players[1].car == 2 &&
+          players[1].role == app::HubServer::Player::Role::Slave,
+          "server reports the second player and excludes the rejected duplicate");
+    check(!first.ready() && !second.ready(), "lobby waits for games to initialize");
+    std::vector<uint8_t> ram1(0x4000), ram2(0x4000);
+    rt::CommBoard board1(ram1.data()), board2(ram2.data());
+    board1.set_hub_transport(&first);
+    board2.set_hub_transport(&second);
+    board1.fg_w(1);
+    board2.fg_w(0);
+    board1.cn_w(1);
+    board2.cn_w(1);
+    wait([&] { return board1.link() == rt::CommBoard::Link::Up && board2.link() == rt::CommBoard::Link::Up; }, [&] {
+        board1.vblank(); board2.vblank(); server.poll();
+    });
+    check(board1.id() == 1 && board2.id() == 2 &&
+          board1.link() == rt::CommBoard::Link::Up && board2.link() == rt::CommBoard::Link::Up,
+          "automatic cabinets start together with stable roles");
+    players = server.players();
+    check(server.started() && players.size() == 2 && players[0].ready && players[1].ready,
+          "server reports when the players start");
+}
+
+void mixed_lobby() {
+    app::HubServer server(0, 2);
+    check(server.error().empty(), "mixed lobby test server starts");
+    if (!server.error().empty()) return;
+    const std::string address = "127.0.0.1:" + std::to_string(server.port());
+    app::HubLink automatic(address, 1), manual(address);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!automatic.assigned() && std::chrono::steady_clock::now() < deadline) {
+        automatic.poll_lobby(); server.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    while (!manual.failed() && std::chrono::steady_clock::now() < deadline) {
+        automatic.poll_lobby(); manual.poll(false); server.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(automatic.assigned() && manual.failed() && !automatic.failed(),
+          "mixed manual player is rejected without disconnecting the automatic lobby");
+}
+
+void player_disconnect() {
+    app::HubServer server(0, 2);
+    check(server.error().empty(), "player status server starts");
+    if (!server.error().empty()) return;
+    auto player = std::make_unique<app::HubLink>("127.0.0.1:" + std::to_string(server.port()), 3);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!player->assigned() && std::chrono::steady_clock::now() < deadline) {
+        player->poll_lobby(); server.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(server.players().size() == 1, "connected player appears in server status");
+    player.reset();
+    const auto disconnect_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!server.players().empty() && std::chrono::steady_clock::now() < disconnect_deadline) {
+        server.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(server.players().empty() && !server.started(), "disconnected player disappears from server status");
+}
+
+void cabinet_settings() {
+    const uint8_t sample[] = {'1','2','3','4','5','6','7','8','9'};
+    check(app::cabinet_checksum(sample, sizeof sample) == 0x31c3, "settings checksum matches CRC-16/XMODEM");
+    app::CabinetSettings settings{};
+    settings[0] = 'S'; settings[1] = 'E'; settings[2] = 'G'; settings[3] = 'A';
+    settings[20] = 37;
+    const auto crc = app::cabinet_checksum(settings.data() + 10, 118);
+    settings[8] = uint8_t(crc); settings[9] = uint8_t(crc >> 8);
+    std::vector<uint8_t> backup(0x4000, 0xff);
+    std::copy(settings.begin(), settings.end(), backup.begin());
+    const auto original = settings;
+    std::array<uint8_t, 256> original_backup{};
+    std::copy_n(backup.begin(), original_backup.size(), original_backup.begin());
+    check(app::configure_online_cabinet(settings, backup, false, 4), "valid settings accept online cabinet selection");
+    check(settings[0x0b] == 2 && settings[0x7c] == 2 && settings[0x0c] == 3 && settings[20] == 37,
+          "selection updates role and car without changing other settings");
+    check(app::valid_cabinet_settings(settings.data()) && app::valid_cabinet_settings(backup.data()) &&
+          app::valid_cabinet_settings(backup.data() + 128), "settings and backup copies have valid checksums");
+    const auto previous = settings;
+    check(!app::configure_online_cabinet(settings, backup, true, 9) && settings == previous,
+          "invalid car number is rejected without modifying settings");
+    settings[20] = 45;
+    app::update_cabinet_checksum(settings.data());
+    backup[20] = 45;
+    app::update_cabinet_checksum(backup.data());
+    check(app::restore_online_cabinet(settings, backup, original, original_backup),
+          "online cabinet settings can be restored");
+    check(settings[0x0b] == original[0x0b] && settings[0x0c] == original[0x0c] &&
+          settings[20] == 45 && backup[20] == 45 && app::valid_cabinet_settings(settings.data()) &&
+          std::equal(original_backup.begin() + 128, original_backup.end(), backup.begin() + 128),
+          "restoration preserves unrelated changes and invalid original backup copies");
+}
+
 void session(int count) {
     app::HubServer server(0, count);
     check(server.error().empty() && server.port() != 0, "server binds an available port");
@@ -163,6 +289,10 @@ void session(int count) {
     check(std::none_of(boards.begin(), boards.end(), [](const auto &b) { return b->link() == rt::CommBoard::Link::Up; }),
           "server waits for exactly one master");
     boards.back()->fg_w(1);
+    for (int i = 0; i < 10; ++i) step();
+    check(std::none_of(links.begin(), links.end(), [](const auto &link) {
+        return link->failed() || link->status() == "waiting for server";
+    }), "manual cabinet may become master without disconnecting the lobby");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (std::chrono::steady_clock::now() < deadline &&
            std::any_of(boards.begin(), boards.end(), [](const auto &b) { return b->link() != rt::CommBoard::Link::Up; }))
@@ -176,6 +306,10 @@ void session(int count) {
         return;
     }
     check(boards.back()->id() == 1, "master receives id 1");
+    const auto players = server.players();
+    check(players.size() == size_t(count) &&
+          std::all_of(players.begin(), players.end(), [](const auto &player) { return player.car == 0; }),
+          "manual clients report unknown car numbers");
     for (int id = 1; id <= count; ++id)
         check(std::count_if(boards.begin(), boards.end(), [id](const auto &b) { return b->id() == id; }) == 1,
               "server assigns each cabinet a unique id");
@@ -244,6 +378,10 @@ int main() {
     app::HubServer bad(0, 9);
     check(!bad.error().empty(), "invalid cabinet count is rejected");
     flag_timing();
+    cabinet_settings();
+    automatic_lobby();
+    mixed_lobby();
+    player_disconnect();
     for (int n : {2, 4, 8}) for (int delay : {10, 25, 50}) simulated_latency(n, delay);
     for (int n : {2, 4, 8}) session(n);
     if (failures) return 1;
